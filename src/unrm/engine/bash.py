@@ -5,10 +5,13 @@ parse() turns one Bash tool command into file operations on canonical paths:
   ("mv"|"cp", srcs, dst, into)     into: True = dst is a directory, None = decide at replay
   ("heredoc", path, body, quoted)  `cat > f <<'EOF'` (only `cat`, one `>` target)
   ("untracked", path, soft)        some unknown write; soft = only matters if path is tracked
+  ("tree", dir)                    repo-wide git command: every tracked path under dir (soft)
+  ("untrackedglob", pattern, rec)  soft untracked for tracked paths matching a glob
 """
 
 from __future__ import annotations
 
+import glob
 import os
 import posixpath
 import re
@@ -109,6 +112,30 @@ GIT_READ_ONLY = frozenset(
         "grep",
     ]
 )
+# Git subcommands that rewrite the working tree without naming the files they touch.
+GIT_REPO_WIDE = frozenset(["merge", "rebase", "pull", "cherry-pick", "revert", "am", "switch"])
+_PKG_VERBS = {
+    "npm": {"install", "i", "add", "remove", "rm", "uninstall", "un", "update", "up", "ci"},
+    "uv": {"add", "remove", "lock", "sync"},
+    "poetry": {"add", "remove", "lock", "update"},
+    "cargo": {"add", "remove", "rm", "update"},
+}
+for _pm in ("pnpm", "yarn", "bun"):
+    _PKG_VERBS[_pm] = _PKG_VERBS["npm"]
+MANIFESTS = (
+    "package.json",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "bun.lockb",
+    "pyproject.toml",
+    "uv.lock",
+    "poetry.lock",
+    "Cargo.toml",
+    "Cargo.lock",
+)
+_ASSIGN = re.compile(r"^([A-Za-z_]\w*)=(.*)$", re.S)
+_VAR = re.compile(r"\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))")
 _WRAPPERS = frozenset({"sudo", "command", "nohup", "time", "env", "exec", "builtin"})
 
 
@@ -154,6 +181,8 @@ _DQ_ESC = re.compile(r"""\\([\\"$`\n])""")
 
 
 def _unquote(word: str) -> str:
+    if "'" not in word and '"' not in word and "\\" not in word:
+        return word
     out = []
     for p in _PIECE.findall(word):
         if p[0] == "'":
@@ -181,7 +210,7 @@ def _tokens(script: str) -> list[str] | None:
 
 
 def _is_punct(tok: str) -> bool:
-    return bool(tok) and all(c in "();<>|&\n" for c in tok)
+    return bool(tok) and not tok.strip("();<>|&\n")
 
 
 def _segments(tokens: list[str]) -> list[tuple[list[str], bool]]:
@@ -230,6 +259,7 @@ def parse(command: str, cwd: str | None) -> Parsed:
             _catch_all([], body, cwd, res)
         return res
     doc_i = 0
+    env: dict[str, str] = {}  # plain VAR=literal assignments seen so far in this command
     for seg, ok in _segments(tokens):
         words: list[str] = []
         redirects: list[tuple[str, str]] = []
@@ -251,8 +281,35 @@ def parse(command: str, cwd: str | None) -> Parsed:
                 continue
             words.append(tok)
             i += 1
+        words = [_subst(w, env) for w in words]
+        redirects = [(op, _subst(t, env)) for op, t in redirects]
+        if ok:
+            _assignments(words, env)
         cwd = _command(words, redirects, seg_docs, cwd, ok, res)
     return res
+
+
+def _subst(word: str, env: dict[str, str]) -> str:
+    """$VAR / ${VAR} from env; unknown variables stay as-is (so the operand stays unparseable).
+    shortcut: single-quoted '$X' is also substituted (quotes are gone by now), rare in practice."""
+    if "$" not in word:
+        return word
+    return _VAR.sub(lambda m: env.get(m.group(1) or m.group(2), m.group(0)), word)
+
+
+def _assignments(words: list[str], env: dict[str, str]) -> None:
+    """Record `A=x`, `A=x B=y` and `export A=x` (not `A=x cmd`: that is the command's env only)."""
+    rest = words[1:] if words[:1] == ["export"] else words
+    pairs = [_ASSIGN.match(w) for w in rest]
+    if not rest or not all(pairs):
+        return
+    for m in pairs:
+        assert m is not None
+        name, val = m.group(1), m.group(2)
+        if "$" in val or "`" in val or not val:
+            env.pop(name, None)
+        else:
+            env[name] = val
 
 
 def _command(
@@ -298,7 +355,7 @@ def _command(
         res.unparsed += 1
         _catch_all(words, "".join(b for _, b in docs), cwd, res)
         return cwd
-    if not words:
+    if not words or name == "export":
         return cwd
     if name == "cd":
         if len(words) == 1 or words[1] in ("-", "~"):
@@ -313,11 +370,29 @@ def _command(
             else:
                 rest = rest[1:]
         sub = rest[0] if rest else ""
-        if sub == "mv":
+        if _git_repo_wide(sub, rest[1:]):
+            # shortcut: "the repo" = every tracked path under the command's cwd; a command run
+            # in a subfolder misses the rest of the repo. Upgrade: find the repo root via logs.
+            root = canon(cwd) if cwd else None
+            if root is None:
+                res.unparsed += 1
+            else:
+                res.ops.append(("tree", root))
+        elif sub == "mv":
             _mv_cp("mv", rest[1:], cwd, res)
         elif sub not in GIT_READ_ONLY:
             _catch_all(rest[1:], "", cwd, res)
         return cwd
+    verbs = _PKG_VERBS.get(name)
+    sub = next((w for w in words[1:] if not w.startswith("-")), "")
+    if name == "pip-compile" or (verbs and (sub in verbs or (name == "yarn" and not sub))):
+        root = canon(cwd) if cwd else None
+        if root is None:
+            res.unparsed += 1
+        else:
+            base = root.rstrip("/")
+            res.ops += [("untracked", f"{base}/{m}", True) for m in MANIFESTS]
+            res.ops.append(("untrackedglob", glob.escape(base) + "/requirements*.txt", False))
     if name == "rm":
         _rm(words[1:], cwd, res)
     elif name in ("mv", "cp"):
@@ -326,6 +401,19 @@ def _command(
         body = "" if name == "cat" else "".join(b for _, b in docs)
         _catch_all(words[1:], body, cwd, res)
     return cwd
+
+
+def _git_repo_wide(sub: str, args: list[str]) -> bool:
+    if sub in GIT_REPO_WIDE:
+        return True
+    if sub == "stash":
+        return args[:1] in (["pop"], ["apply"])
+    if sub == "reset":
+        return "--hard" in args
+    if sub == "checkout":  # `checkout <branch>`; `checkout -- f` / `checkout -b new` name no files
+        ops = [a for a in args if not a.startswith("-")]
+        return "--" not in args and not (args[:1] in (["-b"], ["-B"]) and len(ops) == 1)
+    return False
 
 
 def _read_only(name: str, words: list[str]) -> bool:

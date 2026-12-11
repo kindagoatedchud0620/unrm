@@ -51,6 +51,9 @@ def test_scenario(name: str, tmp_path: Path) -> None:
             assert [list(r) for r in best.known_lines] == exp["known_lines"]
         if "binary" in exp:
             assert rec.binary is exp["binary"]
+        if "stale_by" in exp:
+            got = rec.stale_by.source.value if rec.stale_by else None
+            assert got == exp["stale_by"], (path, rec.stale_by)
         if "moved_to" in exp:
             assert rec.moved_to == canon(exp["moved_to"])
     for path in doc["must_not_appear"]:

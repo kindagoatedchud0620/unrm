@@ -73,3 +73,37 @@ def test_no_cwd() -> None:
     assert ops("rm /abs/x", None) == [("rm", "/abs/x", False)]
     assert parse("rm rel", None).unparsed == 1
     assert hard("echo ok") == []
+
+
+def test_shell_variable_operands() -> None:
+    assert hard('F=a.txt; rm "$F"') == [("rm", "/w/p/a.txt", False)]
+    assert hard("export D=src && rm -r ${D}/x") == [("rm", "/w/p/src/x", True)]
+    r = parse('rm "$NOPE"', CWD)
+    assert r.ops == [] and r.unparsed == 1  # unknown var: counted, never dropped silently
+    assert hard("F=$(pwd)/a; rm $F") == []  # non-literal value stays unknown
+
+
+def test_repo_wide_git_commands() -> None:
+    for cmd in (
+        "git merge feature",
+        "git pull",
+        "git rebase main",
+        "git stash pop",
+        "git reset --hard HEAD~1",
+        "git checkout main",
+        "git switch dev",
+        "git -C sub cherry-pick abc",
+    ):
+        assert ("tree", "/w/p/sub" if "-C" in cmd else "/w/p") in ops(cmd), cmd
+    assert ("tree", "/w/p") not in ops("git checkout -- a.py")
+    assert ("tree", "/w/p") not in ops("git stash list")
+    assert ("tree", "/w/p") not in ops("git status")
+
+
+def test_package_managers_touch_manifests() -> None:
+    got = {o[1] for o in ops("npm install left-pad") if o[0] == "untracked"}
+    assert {"/w/p/package.json", "/w/p/package-lock.json", "/w/p/yarn.lock"} <= got
+    assert "/w/p/uv.lock" in {o[1] for o in ops("cd /w/p && uv add httpx")}
+    assert "/w/p/Cargo.lock" in {o[1] for o in ops("cargo update")}
+    assert ("untrackedglob", "/w/p/requirements*.txt", False) in ops("pip-compile")
+    assert not any(o[1] == "/w/p/package.json" for o in ops("npm run build"))
