@@ -165,3 +165,80 @@ async def test_quit_cancels_scan(monkeypatch) -> None:
         assert started_evt.wait(5)
         await pilot.press("q")
     assert stopped.wait(5)
+
+
+# --- review fixes: partial confirm, ok count, stale marker, escapes ----------------
+
+
+@pytest.fixture
+def real_safety(monkeypatch, tmp_path):
+    """Real plan/apply into tmp; index with a partial, an exact, a stale and an evil path."""
+    from dataclasses import replace
+
+    from unrm.engine.api import DiskStatus, Quality, Source
+
+    monkeypatch.chdir(tmp_path)
+    exact = fakes.record("/proj/a.txt", DiskStatus.MISSING, 1)
+    part = fakes.record("/proj/b.txt", DiskStatus.MISSING, 2)
+    pv = replace(part.best, quality=Quality.PARTIAL, known_lines=((1, 2),))
+    part.best, part.versions[1] = pv, pv
+    stale = fakes.record("/proj/\x1b[31m‮s.txt", DiskStatus.MISSING, 3)
+    sed = replace(
+        stale.versions[2], quality=Quality.UNKNOWN, source=Source.BASH_UNTRACKED,
+        confirmed=True, command="sed -i x", note=None,
+    )  # fmt: skip
+    stale.versions[2] = sed
+    stale.stale_by = sed
+    index = api.Index({r.path: r for r in (exact, part, stale)}, fakes.make_index().stats)
+    monkeypatch.setattr(api, "scan", lambda claude_dir, flt=None, progress=None: index)
+    monkeypatch.setattr(api, "unified_diff", fakes.fake_diff)
+    real, n = safety.plan_restore, iter(range(100))
+    # two restores within one second would share the default timestamped root
+    monkeypatch.setattr(safety, "plan_restore", lambda *a, **k: real(*a, **k, now=f"r{next(n)}"))
+    return tmp_path
+
+
+def _plan_rows(app) -> list[list[str]]:
+    t = app.screen.query_one("#plan", DataTable)
+    return [[str(c) for c in t.get_row_at(i)] for i in range(t.row_count)]
+
+
+async def test_partial_needs_second_confirm_and_ok_count(real_safety) -> None:
+    app = UnrmApp(real_safety / "claude")
+    async with app.run_test() as pilot:
+        await started(app, pilot)
+        await pilot.press("space", "space", "space", "r")
+        rows = _plan_rows(app)
+        acts = sorted(r[1] for r in rows)
+        assert acts == ["create", "create", "skip: partial (use --yes-partial)"]
+        hint = str(app.screen.query_one("#restore-hint").render())
+        assert "p: also write 1 partial" in hint
+        await pilot.press("y")
+        title = str(app.screen.query_one("#restore-title").render())
+        assert "(2 ok, 1 skipped, 0 errors)" in title
+        assert not list(real_safety.rglob("*.unrm-partial"))
+        await pilot.press("escape", "r")
+        await pilot.press("p")
+        assert "create" in {r[1] for r in _plan_rows(app) if "b.txt" in r[0]}
+        await pilot.press("y")
+        assert len(list(real_safety.rglob("b.txt.unrm-partial"))) == 1
+
+
+async def test_stale_marker_and_escaped_paths(real_safety) -> None:
+    app = UnrmApp(real_safety / "claude")
+    async with app.run_test() as pilot:
+        await started(app, pilot)
+        t = app.query_one("#files", DataTable)
+        rows = [[str(c) for c in t.get_row_at(i)] for i in range(t.row_count)]
+        evil = next(r for r in rows if "s.txt" in r[4])
+        assert evil[2] == "exact (stale)"
+        assert "\x1b" not in evil[4] and "‮" not in evil[4]
+        assert "\\x1b" in evil[4] and "\\u202e" in evil[4]
+        t.move_cursor(row=rows.index(evil))
+        await pilot.pause()
+        tl = app.query_one("#timeline", DataTable)
+        assert "best is stale" in tl.get_row_at(2)[4].plain
+        await pilot.press("r")
+        (row,) = _plan_rows(app)
+        assert "older than last change (`sed -i x`" in row[2]
+        assert "\x1b" not in row[0] and "‮" not in row[0]

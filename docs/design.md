@@ -120,14 +120,14 @@ Global: `--claude-dir PATH` (default `~/.claude`, env `UNRM_CLAUDE_DIR`), `--jso
 | `unrm verify [--json]` | exact-match %, checked/skipped counts, redacted mismatch reasons |
 | `unrm doctor [--json]` | paths, versions, sessions, oldest, retention, warnings |
 
-Exit codes: 0 ok, 1 nothing matched, 2 usage, 3 refused (safety), 4 partial results only.
+Exit codes: 0 ok, 1 nothing matched or nothing written (including exists-only plans), 2 usage, 3 refused (safety: unsafe path, claude dir, `--force` without a TTY, write error), 4 partial results only.
 
 ### 4.1 Restore safety rules (`cli/safety.py`)
 1. Default root is `./unrm-restored/<YYYYmmdd-HHMMSS>/`, created fresh (it fails if it exists). Target = `root / <canonical path without anchor>`. A Windows `C:/x` maps to `root/C/x`.
 2. `safe_target`: reject NUL, empty, or a component of `..` after lexical normalization. Then compute the target and require `commonpath([realpath(root), realpath(parent_of_target_existing_prefix)]) == realpath(root)`. Every directory component we create is created with `mkdir` (not `makedirs` over symlinks). If any existing component inside the root is a symlink, refuse.
 3. Files are written with `os.open(O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW)` and the bytes are fsynced. A file is never opened for truncation unless the OVERWRITE path has been confirmed.
 4. `--in-place`: the target is the original path. CREATE only if `not lexists(target)`, else SKIP_EXISTS. The allowed root is `--project` if given, else `$HOME`; anything outside is SKIP_UNSAFE unless `--in-place-root DIR` widens it.
-5. OVERWRITE needs `--force` **and** an interactive y/N per file (or one "all"). If stdin isn't a TTY, `--force` alone refuses (exit 3). Before an overwrite, the old file is renamed to `<name>.unrm-bak-<ts>` (no data loss).
+5. OVERWRITE (in a restore folder or `--in-place`) needs `--force` **and** an interactive y/N per file (or one "all"). If stdin isn't a TTY, `--force` alone refuses (exit 3). Before an overwrite, the old file is hard-linked to `<name>.unrm-bak-<ts>` and then atomically replaced, keeping its mode (no data loss). This is the one documented way `--in-place` touches an existing file (RT-14, accepted).
 6. PARTIAL versions are always written with a `.unrm-partial` suffix, with unknown ranges replaced by a marker line `⟪unrm: lines A–B unknown⟫`. They are never written in place (SKIP_PARTIAL_IN_PLACE).
 7. `--dry-run` prints the full plan, writes nothing, and doesn't create the root.
 8. The engine never writes. Only `apply_plan` does.

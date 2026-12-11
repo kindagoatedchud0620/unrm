@@ -308,3 +308,97 @@ def test_fresh_root_parent_symlink_refused(tmp_path: Path, monkeypatch: pytest.M
     plan = plan_restore([ver("/p/a")], claude_dir=tmp_path / "c", now="t")
     assert apply_plan(plan, confirm=yes)[0].error
     assert list(elsewhere.iterdir()) == []
+
+
+# --- RT-13: the --to root itself ---------------------------------------------------
+
+
+@posix_only
+@pytest.mark.parametrize("dir_fd", [True, False])
+@pytest.mark.parametrize("existed", [True, False])
+def test_apply_refuses_swapped_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dir_fd: bool, existed: bool
+) -> None:
+    monkeypatch.setattr(safety, "_HAS_DIR_FD", dir_fd)
+    root, victim = tmp_path / "out3", tmp_path / "victim"
+    victim.mkdir()
+    if existed:
+        root.mkdir()
+    plan = plan_restore([ver("/x3.txt")], claude_dir=tmp_path / "c", to=root)
+    if existed:
+        root.rmdir()
+    root.symlink_to(victim)  # race between plan and apply
+    res = apply_plan(plan, confirm=yes)
+    assert res[0].error and "output folder" in res[0].error
+    assert list(victim.iterdir()) == []
+
+
+@posix_only
+def test_apply_refuses_replaced_root_dir(tmp_path: Path) -> None:
+    root = tmp_path / "out"
+    root.mkdir()
+    plan = plan_restore([ver("/x.txt")], claude_dir=tmp_path / "c", to=root)
+    root.rename(tmp_path / "moved")
+    root.mkdir()  # a different directory under the same name
+    res = apply_plan(plan, confirm=yes)
+    assert res[0].error and "changed since planning" in res[0].error
+    assert list(root.iterdir()) == []
+
+
+def test_to_root_created_and_reused(tmp_path: Path) -> None:
+    root = tmp_path / "a" / "out"
+    plan = plan_restore([ver("/x.txt")], claude_dir=tmp_path / "c", to=root)
+    assert plan.root_id is None
+    assert not apply_plan(plan, confirm=yes)[0].error
+    plan = plan_restore([ver("/y.txt")], claude_dir=tmp_path / "c", to=root)
+    assert plan.root_id is not None
+    assert not apply_plan(plan, confirm=yes)[0].error
+    assert sorted(p.name for p in root.iterdir()) == ["x.txt", "y.txt"]
+
+
+# --- M1 ---------------------------------------------------------------------------
+
+
+def test_skip_partials(tmp_path: Path) -> None:
+    v = ver("/p.txt", b"a\n", quality=Quality.PARTIAL, known_lines=((1, 1),))
+    plan = plan_restore([v, ver("/e.txt")], claude_dir=tmp_path / "c", to=tmp_path / "o")
+    got = safety.skip_partials(plan.items)
+    assert [i.action for i in got] == [Action.SKIP_PARTIAL, Action.CREATE]
+    assert Action.SKIP_PARTIAL.value == "skip: partial (use --yes-partial)"
+
+
+# --- RT-07: display strings ---------------------------------------------------------
+
+_FORBIDDEN = {*map(chr, range(0x20)), *map(chr, range(0x7F, 0xA0)), "؜", "‎",
+              "‏", *map(chr, range(0x202A, 0x202F)), *map(chr, range(0x2066, 0x206A))}  # fmt: skip
+
+
+@settings(max_examples=500)
+@given(s=st.text(alphabet=st.one_of(st.sampled_from(sorted(_FORBIDDEN)), st.characters())))
+def test_clean_removes_control_and_bidi(s: str) -> None:
+    from unrm.cli.text import clean, clean_text
+
+    assert not _FORBIDDEN & set(clean(s))
+    assert not (_FORBIDDEN - {"\n", "\t"}) & set(clean_text(s))
+    if not _FORBIDDEN & set(s) and "\\" not in s:
+        assert clean(s) == s
+
+
+@settings(max_examples=200)
+@given(
+    s=st.text(alphabet=st.one_of(st.sampled_from(sorted(_FORBIDDEN | set("[]/"))), st.characters()))
+)
+def test_rendered_table_has_no_raw_controls(s: str) -> None:
+    import io
+
+    from rich.console import Console
+    from rich.table import Table
+
+    from unrm.cli.commands import _e
+
+    buf = io.StringIO()
+    t = Table()
+    t.add_column("p")
+    t.add_row(_e(s))
+    Console(file=buf, width=200, color_system=None).print(t)
+    assert not (_FORBIDDEN - {"\n"}) & set(buf.getvalue())

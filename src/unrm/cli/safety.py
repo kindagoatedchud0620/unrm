@@ -35,6 +35,7 @@ class Action(str, Enum):
     SKIP_NO_CONTENT = "skip: nothing rebuildable"
     SKIP_PARTIAL_IN_PLACE = "skip: partial rebuild not written in place"
     SKIP_CLAUDE_DIR = "skip: target inside claude dir"
+    SKIP_PARTIAL = "skip: partial (use --yes-partial)"
 
 
 @dataclass(frozen=True)
@@ -54,6 +55,7 @@ class RestorePlan:
     items: list[PlannedWrite]
     fresh: bool = False  # apply_plan must create root itself and fail if it exists
     claude_dir: Path | None = None  # re-checked by apply_plan
+    root_id: tuple[int, int] | None = None  # (st_dev, st_ino) of root at plan time, if it existed
 
 
 WRITES = (Action.CREATE, Action.OVERWRITE)
@@ -266,7 +268,7 @@ def plan_restore(
             skip(Action.SKIP_CLAUDE_DIR, "target is inside the claude dir", t)
             continue
         if v.quality not in (Quality.EXACT, Quality.PARTIAL) or v.content is None:
-            skip(Action.SKIP_NO_CONTENT, f"no bytes for a {v.quality.value} version", t)
+            skip(Action.SKIP_NO_CONTENT, f"no bytes ({v.quality.value} version)", t)
             continue
         if partial and in_place:
             skip(Action.SKIP_PARTIAL_IN_PLACE, "partial rebuilds only go to a restore folder", t)
@@ -313,7 +315,22 @@ def plan_restore(
                 v, target, Action.SKIP_EXISTS, partial, "exists; --force to overwrite"
             )
     final = [i for i in items if i is not None]
-    return RestorePlan(root, in_place, final, fresh=fresh, claude_dir=claude_dir)
+    root_id = None
+    with contextlib.suppress(OSError):
+        st = os.stat(root) if in_place else os.lstat(root)
+        if stat.S_ISDIR(st.st_mode):
+            root_id = (st.st_dev, st.st_ino)
+    return RestorePlan(root, in_place, final, fresh=fresh, claude_dir=claude_dir, root_id=root_id)
+
+
+def skip_partials(items: list[PlannedWrite]) -> list[PlannedWrite]:
+    """Default policy (CLI without --yes-partial, TUI until confirmed): don't write partials."""
+    return [
+        replace(i, action=Action.SKIP_PARTIAL, reason="partial rebuild; not written by default")
+        if i.partial and i.action in WRITES
+        else i
+        for i in items
+    ]
 
 
 # --- rendering ---------------------------------------------------------------
@@ -354,9 +371,9 @@ def _write_all(fd: int, data: bytes) -> None:
     os.fsync(fd)
 
 
-def _walk_dir_fd(root: Path, names: tuple[str, ...]) -> int:
+def _walk_dir_fd(root_fd: int, names: tuple[str, ...]) -> int:
     """Open (creating as needed) root/names... without following any symlink below root."""
-    fd = os.open(root, os.O_RDONLY | _O_DIRECTORY | _O_CLOEXEC)
+    fd = os.dup(root_fd)
     try:
         for name in names:
             with contextlib.suppress(FileExistsError):
@@ -416,10 +433,41 @@ def _overwrite(parent: int | str, name: str, data: bytes, ts: str) -> None:
         raise
 
 
-def _write_one(root: Path, item: PlannedWrite, data: bytes, ts: str) -> None:
-    *dirs, name = item.target.relative_to(root).parts
+def _open_root(plan: RestorePlan) -> int | None:
+    """Create/open the root once. Its last component is never followed as a symlink
+    (except a --project folder in place), and it must still be the directory planned."""
+    root = plan.root
+    if plan.fresh or not plan.in_place:
+        os.makedirs(root.parent, exist_ok=True)
+        if plan.fresh:
+            if _is_link(os.lstat(root.parent)):
+                raise OSError(f"{root.parent.name} is a symlink")
+            os.mkdir(root)  # fails if it exists
+        else:
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(root)
+    elif not os.path.isdir(root):
+        raise FileNotFoundError(f"--project folder not found: {root}")
     if _HAS_DIR_FD:
-        fd = _walk_dir_fd(root, tuple(dirs))
+        flags = os.O_RDONLY | _O_DIRECTORY | _O_CLOEXEC | (0 if plan.in_place else _O_NOFOLLOW)
+        fd = os.open(root, flags)
+        st = os.fstat(fd)
+    else:
+        fd = None
+        st = os.stat(root) if plan.in_place else os.lstat(root)
+        if _is_link(st) or not stat.S_ISDIR(st.st_mode):
+            raise OSError("output folder is not a plain directory")
+    if plan.root_id is not None and (st.st_dev, st.st_ino) != plan.root_id:
+        if fd is not None:
+            os.close(fd)
+        raise OSError("output folder changed since planning")
+    return fd
+
+
+def _write_one(root: Path, root_fd: int | None, item: PlannedWrite, data: bytes, ts: str) -> None:
+    *dirs, name = item.target.relative_to(root).parts
+    if root_fd is not None:
+        fd = _walk_dir_fd(root_fd, tuple(dirs))
         try:
             if item.action == Action.OVERWRITE:
                 _overwrite(fd, name, data, ts)
@@ -442,22 +490,29 @@ def apply_plan(plan: RestorePlan, *, confirm: Callable[[PlannedWrite], bool]) ->
     "<name>.unrm-bak-<ts>" first and replace atomically, preserving the file mode.
     """
     ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-    root = plan.root
-    out: list[PlannedWrite] = []
     root_error: str | None = None
+    root_fd: int | None = None
     if any(i.action in WRITES for i in plan.items):
         try:
-            if plan.fresh:
-                os.makedirs(root.parent, exist_ok=True)
-                if _is_link(os.lstat(root.parent)):
-                    raise OSError(f"{root.parent.name} is a symlink")
-                os.mkdir(root)  # fails if it exists
-            elif not plan.in_place:
-                os.makedirs(root, exist_ok=True)
-            elif not os.path.isdir(root):
-                raise FileNotFoundError(f"--project folder not found: {root}")
+            root_fd = _open_root(plan)
         except OSError as e:
             root_error = f"output folder: {e.strerror or e}"
+    try:
+        return _apply_items(plan, confirm, ts, root_fd, root_error)
+    finally:
+        if root_fd is not None:
+            os.close(root_fd)
+
+
+def _apply_items(
+    plan: RestorePlan,
+    confirm: Callable[[PlannedWrite], bool],
+    ts: str,
+    root_fd: int | None,
+    root_error: str | None,
+) -> list[PlannedWrite]:
+    root = plan.root
+    out: list[PlannedWrite] = []
     for item in plan.items:
         if item.action not in WRITES:
             out.append(item)
@@ -480,7 +535,7 @@ def apply_plan(plan: RestorePlan, *, confirm: Callable[[PlannedWrite], bool]) ->
         if item.partial:
             data = render_partial(item.version)
         try:
-            _write_one(root, item, data, ts)
+            _write_one(root, root_fd, item, data, ts)
         except OSError as e:
             out.append(replace(item, error=f"{type(e).__name__}: {e.strerror or e}"))
         else:
