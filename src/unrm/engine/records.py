@@ -152,6 +152,9 @@ class Scanner:
         with open(path, "rb") as f:
             for lineno, line in enumerate(f, 1):
                 st.lines += 1
+                if b"}" not in line[-3:]:  # truncated or not a JSON object: no decode needed
+                    st.garbled += 1
+                    continue
                 head = line[:64]
                 if b'"type":"api-request' in head:
                     continue
