@@ -123,3 +123,12 @@ No finding writes outside the output root or into the claude dir. The worst prob
 - **Network and telemetry**: no `socket`, `urllib`, `http`, `requests`, `subprocess` or `webbrowser` in `src/`. The dependencies are typer, rich, textual and orjson only.
 
 Not covered: the TUI restore path (it uses the same `safety` API), Windows-specific write code (`_walk_lstat`), and real-format verification for RT-16.
+
+## Lead triage (2026-12-11)
+
+| item | owner | decision |
+|---|---|---|
+| RT-01, 02, 03, 04, 05, 06, 08, 09, 11, 12, 16, 17 | engine | fix (engine fix round 2) |
+| RT-07, 10, 13 | cli/tui | fix (CLI/TUI fix round) |
+| RT-14 | — | **accepted.** CLAUDE.md rule 4 allows an overwrite only with `--force` + an interactive confirm. In-place is the only mode where an existing file can be the target. A hard-linked `.unrm-bak-<ts>` is always made first, so no data is lost. Help and README will state this plainly. |
+| RT-15 | — | **accepted (documented limit).** Case/NFC grouping follows the host OS. Logs copied from a case-sensitive Linux machine to macOS may merge two paths that differ only by case. This is rare, and `show` lists every spelling seen. Revisit if reported. |
