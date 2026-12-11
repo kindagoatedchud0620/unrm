@@ -1,5 +1,5 @@
-"""CLI entry point. Real commands land in Phase 3."""
+"""CLI entry point (`unrm`)."""
 
+from unrm.cli.commands import app, main
 
-def main() -> None:
-    print("unrm: not built yet")
+__all__ = ["app", "main"]
