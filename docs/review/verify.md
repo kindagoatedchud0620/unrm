@@ -1,85 +1,82 @@
-# verify on real logs (redacted)
+# verify on real logs, round 2 (redacted)
 
-Run: `unrm verify --json` against the default `~/.claude` (read-only), 2026-12-11.
-The logs were growing during the run (other live sessions), so the numbers differ a little from the first engine run (525/534).
-No file content, real paths or command text appear below. Paths are shown as `/Users/<user>/<project>/<ext>`.
-Scripts used: `/tmp/unrm-verify/scripts/` (kept; they print only lengths, offsets, timestamps and booleans).
+Run: `unrm verify --json` against the default `~/.claude` (read-only), 2026-12-11, main @ 0eb681c, ~748 MB of transcripts (live, still growing).
+This report has no file content, real paths or real command text. Command shapes appear as verbs only (`mv $VAR <file>`).
+Scripts: `/tmp/unrm-verify/scripts/` (kept; they print only lengths, timestamps, op kinds, verbs and booleans). All other scratch files were deleted.
+
+## Round 1 in brief
+
+527 checked, 98.48 % exact, 0 wrong rebuilds. All 8 mismatches were stale: the disk changed after the last logged version. 5 of those came from logged writers the parser missed (`$VAR` operands, `npm install`, `git merge` ×3), 3 were outside writes. Other findings: 42 % of newest-unknown files still matched disk; `list` median was 2.73 s with one 951 s outlier. Round 2 fixed the $VAR assignments, package managers, repo-wide git, the `stale_match` counter and the `list` speed.
 
 ## Totals
 
 | metric | value |
 |---|---|
-| checked | 527 |
-| exact match | 519 (**98.48 %**) |
-| full-content sources (Write, Read, file-history, Bash heredoc) | 509 / 516 (**98.64 %**) |
-| derived sources (Edit, bashEditDiff, Bash cp) | 10 / 11 (90.9 %) |
-| mismatches where the rebuilt bytes were wrong for the logged moment | **0** |
-| mismatches where disk changed after the last logged version (disk mtime > version ts) | 8 / 8 |
-
-### By source
+| checked | 504 |
+| exact match | 500 (**99.21 %**) |
+| full-content sources (Write, Read, file-history, Bash heredoc) | 485 / 487 (**99.59 %**) |
+| derived sources (Edit, Bash mv, Bash cp) | 15 / 17 |
+| stale_match (newest unknown, disk still equals best) | 212 (221 on a recount a few minutes later, logs growing) |
+| rebuilds wrong for the logged moment | **0** |
 
 | source | exact / checked |
 |---|---|
-| Read | 331 / 332 |
-| Write | 70 / 71 |
-| file-history | 66 / 68 |
-| Bash heredoc | 42 / 45 |
-| Edit | 8 / 8 |
-| bashEditDiff | 1 / 1 |
-| Bash cp | 1 / 2 |
+| Read | 314 / 315 |
+| Write | 95 / 95 |
+| file-history | 39 / 40 |
+| Bash heredoc | 37 / 37 |
+| Edit | 13 / 13 |
+| Bash mv | 1 / 1 |
+| Bash cp | 1 / 3 |
 
-## Mismatches
+| skipped reason | count |
+|---|---|
+| newest is unknown | 548 |
+| missing on disk | 393 |
+| binary | 47 |
+| newest is partial | 4 |
+| newest is absent | 1 |
 
-Each mismatch is a stale rebuild: the file was rewritten after Claude's last recorded state. `engine_bug=yes` means the logs contain the command that rewrote it, but the engine did not turn that command into an UNKNOWN version. The engine then still treats an old EXACT state as current. If that file is later deleted, `restore` would bring back the old content and label it exact.
+All round-1 engine-bug mismatches (M-01, M-02, M-04..M-06) now verify as exact or are correctly skipped as unknown.
 
-- M-01 source=Write path=/Users/\<user\>/\<arena-run\>/.md cause=`sed -i`/`perl -0pi` on an operand given as a shell variable (`F=<path>; sed -i … "$F"`) evidence=len 20163 vs 20245; 194/194 lines; 4 single-line replacements; writer command logged at mtime−1 s; version→mtime +7853 s engine_bug=yes suggested_fix=in `bash.parse`, keep a per-command map of plain `VAR=literal` assignments (bare assignment segments are currently dropped by the env-prefix strip) and substitute `$VAR`/`"${VAR}"` before resolving. At minimum, send assignment values through `_catch_all` when a later segment is not read-only.
-- M-02 source=Bash heredoc path=/Users/\<user\>/\<project\>/.json cause=package manager rewrote its manifest (`npm install <pkg>`, which names no file) evidence=len 256 vs 389; +5 lines inserted, nothing else changed; `npm install` logged at mtime−1 s; version→mtime +97 s engine_bug=yes (gap) suggested_fix=treat `npm/pnpm/yarn/bun install|add|remove|uninstall|update`, `uv add|remove`, `poetry add`, `cargo add|rm` as soft-UNTRACKED writers of the manifest + lockfile in the effective cwd (`package.json`, `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `pyproject.toml`, `uv.lock`, `Cargo.toml`, `Cargo.lock`).
-- M-03 source=file-history path=/Users/\<user\>/\<project\>/.md cause=legit stale: edited outside Claude Code evidence=len 4704 vs 4705; one space inserted at line 1 col 0; no logged writer mentions the file or its folder in the window; version→mtime +846788 s (~9.8 days) engine_bug=no suggested_fix=none
-- M-04 source=Bash cp path=/Users/\<user\>/\<project\>/\<worktree\>/.rs cause=`git merge` in the repo brought in lines that another session had appended in a different worktree evidence=len 2556 vs 4448; disk = rebuilt bytes + 39 appended lines (prefix match); `git merge` logged in an ancestor cwd at mtime−8 s engine_bug=yes (gap) suggested_fix=treat `git merge|rebase|pull|cherry-pick|revert|am|stash pop|stash apply|switch|checkout <branch>|reset --hard` as soft-UNTRACKED for every tracked path under the repo (cwd / `-C`). design §2.5 already lists `git reset --hard` this way, but it isn't implemented; today `GIT_READ_ONLY` misses these and `_catch_all` only marks the branch names.
-- M-05 source=Bash heredoc path=/Users/\<user\>/\<this-repo\>/.py cause=`git merge --no-ff` of a worktree branch evidence=len 109 vs 100; 5/5 lines; merge logged at mtime−0.9 s; version→mtime +1968 s engine_bug=yes (gap) suggested_fix=same as M-04
-- M-06 source=file-history path=/Users/\<user\>/\<this-repo\>/.py cause=`git merge --no-ff` of a worktree branch where the file was rewritten evidence=len 2414 vs 18228; 74 vs 488 lines; merge logged at mtime−0.9 s; version→mtime +821 s engine_bug=yes (gap) suggested_fix=same as M-04
-- M-07 source=Bash heredoc path=/Users/\<user\>/\<this-repo\>/.py cause=inline `python3 - <<EOF` script that globbed a folder and rewrote files; the file is never named literally evidence=len 471 vs 471; one line moved (insert 1 + delete 1); script logged at mtime−1 s; version→mtime +47 s engine_bug=no (only fixable by guessing) suggested_fix=optional: when an inline script body has a write call (`write_text`, `open(..., "w")`) and a glob/`rglob`, mark tracked paths under the folders it names as soft-UNTRACKED, with the warning "may have been changed by an inline script"
-- M-08 source=Read path=/tmp/\<claude-task-dir\>/.output cause=legit stale: background-task output file still growing after the Read evidence=len 430 vs 558; disk = rebuilt bytes + 4 lines (prefix match); version→mtime +6 s engine_bug=no suggested_fix=optional: skip or flag Claude Code's own task output files (`/tmp/claude-*/…/tasks/*.output`) as volatile in verify/list
+## Mismatches (4)
 
-Summary: 0 wrong rebuilds. 5 of 8 come from logged writers that the parser doesn't recognise (two classes: shell-variable operands, and repo-wide or package-manager writers). 3 of 8 are outside writes, or writes that can't be attributed without interpreting a script.
+- V-01 source=Bash cp (a backup copy of Claude Code's own settings file, in a different folder from the projects) cause=**engine bug**. The copy source had been rewritten one step earlier by `jq … > $VAR && mv $VAR <file>`. In this command `$VAR` comes from `VAR=$(mktemp …)`, so the source operand can't be resolved, and `_mv_cp` then drops the whole `mv`: the destination gets no version at all. The settings file kept its old EXACT state, and the later `cp` copied that stale state. evidence: len 1758 vs 2261; disk mtime is 0.03 s before the cp's record ts (so the copy itself is faithful); `bash.parse` gives `cp`, `untrackedtree` ×N, and nothing for the mv destination. repro: `T=$(mktemp); jq . a.json > "$T" && mv "$T" a.json` after an Edit of `a.json`, then `cp a.json a.bak`. Expected: `a.json` and `a.bak` are UNKNOWN. Actual: both EXACT and stale. fix: in `_mv_cp`, when `dst` resolves but a source does not (or is a glob), emit `("untracked", dst, False)` (hard). If `into` is true, emit `("untrackedtree", dst)` instead. Today it only does `unparsed += 1`. The same gap applies to `cp $VAR dst`.
+- V-02 source=Bash cp (an earlier backup of the same settings file) cause=legit stale. The source was changed outside the logs between its last logged Edit and the copy (~24 h). The only logged commands in that window are read-only (`jq`, `ls`, `grep`). Claude Code rewrites its own settings file itself (the file's mtime is today). evidence: len 1758 vs 1927; disk mtime is 4 s before the cp's ts. engine_bug=no. Optional fix: treat files under the Claude data folder as volatile (they are written by the app, not by tools) and mark their rebuilds "may be stale".
+- V-03 source=file-history (.md) cause=legit stale: same file as round-1 M-03, edited outside Claude Code ~9.8 days after the last version; one space was inserted. engine_bug=no.
+- V-04 source=Read (Claude Code background-task `.output`) cause=legit stale: same as round-1 M-08. The file was still growing 6 s after the Read; disk = rebuilt bytes + 4 lines. engine_bug=no. Round-1's optional fix (flag task output files as volatile) is not done.
 
-## Skipped-reason review
+Summary: 1 engine bug (an `mv` with an unresolved source is dropped entirely), 3 outside writes.
 
-| reason | count | verdict |
-|---|---|---|
-| missing on disk | 319 | correct (handled by `missing`/`restore`) |
-| newest is unknown | 345 | correct by design, but over-cautious (see below) |
-| binary | 47 | correct (image Reads, no bytes) |
-| newest is partial | 5 | correct (ranged Reads only, no exact version ever) |
-| newest is absent | 1 | correct: a `git mv` moved the file away, and it was recreated outside the logs 42 s later |
+## Over-caution: newest unknown but disk == best
 
-UNKNOWN breakdown (recount with the scripts; the live logs gave 353): the newest source is `Bash (untracked write)` for 348, `Bash cp` from an unknown source for 3 (expected) and `bashEditDiff` with no base state for 2 (expected).
-- For 150 / 353 (42 %), the last EXACT version is still byte-equal to disk. The R4 catch-all marked them UNKNOWN, but the command didn't actually change them. These files could have been checked. Suggested: in `verify`, report them as a second line ("unknown but matches last exact: N"). In `list`, show disk status MATCH when the bytes are equal even though the newest version is UNKNOWN.
-- For 179, the last EXACT version differs from disk, so the UNKNOWN flag was right.
-- 24 have no EXACT version at all.
-- Minor: for the 2 bashEditDiff cases the note says "did not apply", but the actual reason is "no base state". A clearer note would help users.
+Recount: 221 files. Each one was attributed to the parse rule and command segment that produced its newest UNKNOWN (bash.parse re-run with the record's cwd):
 
-## Restore sanity
+| rule | all 221 | random sample 20 | verbs (all) |
+|---|---|---|---|
+| repo-wide git (`tree`) | 105 | 8 | `git pull` 67, `git stash pop` 34, `git cherry-pick` 3, `git checkout <branch>` 1 |
+| operand is the file itself (`untrackedtree` on a file) | 67 | 4 | `python`/`python3` 41, `uv run python` 8, `timeout …` 7, `node` 6, others 5 |
+| RT-03 directory operand | 37 | 7 | `npx tsc --noEmit` 18, `uv run ruff check` (no `--fix`) 11, python in a subshell 5, `uv run python` 3, other 1 |
+| redirect / fragment (`untracked`) | 14 | 1 | inline python scripts mostly |
 
-- `--dry-run` for 5 missing files to a `--to` folder: planned 5 creates, the folder was not created, and no `./unrm-restored/` appeared in the cwd.
-- 5 real restores (one `--to /tmp/unrm-verify/restore-N` each; extensions .py ×2, .json, .md, .ts): 5/5 written at the mirrored path, mode 0644, byte-equal to the engine's `best`. Both .py files compile, the .json parses, and the .md/.ts files decode as UTF-8. The restore folders were deleted afterwards.
+Findings:
+- **RT-03 is too aggressive for checkers.** 29 of its 37 files (78 %) come from `tsc --noEmit` and `ruff check` without `--fix`, which never write. `pytest` and `mypy` show up in the full unknown set too. Narrowing: before `_catch_all`, treat as read-only `tsc` with `--noEmit`, `ruff check` without `--fix`/`--unsafe-fixes`, `mypy`, `pytest`, `pyright`, `eslint` without `--fix`, and `prettier --check`. Do this after unwrapping `uv run`, `npx`, `pnpm exec`, `bunx` and `python -m`. Today `uv run X` and `npx X` go straight into the catch-all with `X` as an operand.
+- **The script operand of an interpreter is tainted.** `python x.py`, `node x.js`, `bash x.sh` and `uv run python x.py` mark `x.py` itself unknown (67 files, 30 % of the 221). Narrowing: for interpreters (`python*`, `node`, `bash`, `sh`, `zsh`, `ruby`, `deno run`, `tsx`, `bun run`), skip the first non-option operand (the program is read, not written), and keep later operands soft. Also add `timeout` (it takes a duration argument) and `nice` to the wrapper strip.
+- **The repo-wide git rule is right but costly.** 101 of 105 come from `git pull` and `git stash pop`, which did not touch these files. The tool result often says so: a cheap narrowing is no taint when the result contains `Already up to date.` or `No stash entries found.`. Better: taint only the paths a merge or pull diffstat lists. None of the 67 pull results here had a recognisable marker (quiet or redirected output), so the cheap version would not have helped in this sample.
 
-## removed_by attribution spot-check (6 samples)
+## Missing attribution (5) and restores (2)
 
 | ext | removed_by | how the command hits the path | plausible |
 |---|---|---|---|
-| .md | Bash mv | `mv` with the full path as source (moved_to set) | yes |
-| .png | Bash rm | `rm -rf` on a parent-folder glob | yes |
-| .png | Bash rm | same command as above, another file under the glob | yes |
-| .ts | Bash mv | `git mv -f … \|\| mv …` relative to cwd (moved_to set) | yes |
-| .py | Bash mv | `mv` relative to cwd (moved_to set) | yes |
-| .mjs | Bash rm | `rm` with a relative operand (re-parsed with its cwd: rm op hits the path) | yes |
+| .md | Bash mv | `mv` of a parent folder (moved_to set) | yes |
+| .png | Bash rm | `rm` glob matches the path | yes |
+| .py | Bash mv | `mv` with the file as the source (moved_to set) | yes |
+| .new | Bash rm | `rm` names the file | yes |
+| .png | Bash rm | `rm` glob, but the same command recreated the file, and a Bash command 25 s later made the final change | partly: binary, not restorable; `removed_by` points at a removal that was undone |
 
-6/6 plausible.
+Restores (`--to /tmp/unrm-verify/restore-N`, .py and .json): 2/2 written at the mirrored path, mode 0644, byte-equal to `best`. The .py compiles and the .json parses. No `./unrm-restored/` appeared. Both folders were deleted afterwards.
 
-## Timing (`unrm list --json > /dev/null`, warm, ~727 MB of transcripts)
+## Timing
 
-- 5 timed warm runs (`/usr/bin/time -p`): 1.49, 1.75, 2.73, 3.40 and **951.58 s**. **Median 2.73 s**, over the R-speed target of 2.0 s warm.
-- A further 8 runs under a stall watchdog took 2–3 s each (1 s resolution), with no stall. Earlier, a separate warm-up run also appeared to take ~15 min.
-- The ~16-minute outlier happened in 1 of 14 timed runs and could not be reproduced under the watchdog, so there is no stack sample. Likely suspects: a lazy disk read that blocks (`_read_disk`/`_on_disk` opens every listed path; a FIFO or a file on a stalled mount would block `open()`), or heavy machine contention from parallel agent sessions. Suggested fix: in `_read_disk`, `lstat` first and skip anything that is not `S_ISREG`; open with `O_NONBLOCK`. Worth a follow-up with `sample` attached when it recurs.
-- `verify --json`: 1.56 s single warm run.
+- `unrm list --json > /dev/null`, warm, 5 runs: 1.90, 1.89, 1.91, 1.90, 1.86 s. **Median 1.90 s**, under the 2.0 s target, with no outlier (round 1: 2.73 s, one 951 s run).
+- `verify --json`: 4.96 s on a single run (first run of the session, not warm).
