@@ -138,8 +138,8 @@ class VerifyReport:
     exact: int
     skipped: Counter[str]  # reason -> count (not exact-sourced, changed by Bash, binary...)
     items: list[VerifyItem]
-    stale_match: int = 0  # files whose newest state is UNKNOWN but still equal best on disk
     by_source: dict[str, tuple[int, int]] = field(default_factory=dict)  # src: (exact, checked)
+    stale_match: int = 0  # files whose newest state is UNKNOWN but still equal best on disk
 
     @property
     def percent(self) -> float:

@@ -33,7 +33,12 @@ def canon(path: str, cwd: str | None = None) -> str | None:
             if not cwd:
                 return None
             path = ntpath.join(cwd, path)
-        return PureWindowsPath(ntpath.normpath(path)).as_posix()
+        wp = PureWindowsPath(ntpath.normpath(path))
+        # shortcut: UNC paths (\\host\share) are skipped, since "//host/share" would collide with
+        # POSIX keys; map them to a distinct key form if Windows users report them.
+        if not re.fullmatch(r"[A-Za-z]:", wp.drive):
+            return None
+        return wp.as_posix()
     if not path.startswith("/"):
         if not cwd or not cwd.startswith("/"):
             return None
