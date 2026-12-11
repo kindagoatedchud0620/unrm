@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import re
+import stat
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -41,3 +43,17 @@ def blob_path(claude_dir: Path, session_id: str, name: Any) -> Path | None:
     if not isinstance(name, str) or not _BLOB_NAME.fullmatch(name) or "/" in session_id:
         return None
     return claude_dir / "file-history" / session_id / name
+
+
+def blob_state(blob: Path | None, root: str) -> str:
+    """Returns "ok", "missing" or "unsafe". A blob must be a regular file (lstat: never a symlink)
+    whose real path stays inside root (the resolved file-history dir)."""
+    if blob is None:
+        return "missing"
+    try:
+        st = os.lstat(blob)
+    except (OSError, ValueError):
+        return "missing"
+    if not stat.S_ISREG(st.st_mode) or not os.path.realpath(blob).startswith(root + os.sep):
+        return "unsafe"
+    return "ok"
