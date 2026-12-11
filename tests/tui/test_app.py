@@ -192,6 +192,9 @@ def real_safety(monkeypatch, tmp_path):
     index = api.Index({r.path: r for r in (exact, part, stale)}, fakes.make_index().stats)
     monkeypatch.setattr(api, "scan", lambda claude_dir, flt=None, progress=None: index)
     monkeypatch.setattr(api, "unified_diff", fakes.fake_diff)
+    real, n = safety.plan_restore, iter(range(100))
+    # two restores within one second would share the default timestamped root
+    monkeypatch.setattr(safety, "plan_restore", lambda *a, **k: real(*a, **k, now=f"r{next(n)}"))
     return tmp_path
 
 
