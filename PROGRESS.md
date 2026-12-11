@@ -1,6 +1,6 @@
 # unrm progress
 
-**Phase:** 2 — Design (critic review running) · fixture-smith started early
+**Phase:** 3 — Build (Gate 1 approved 2026-12-10)
 
 ## Done
 - Phase 0: skeleton, CLAUDE.md, 10 agents, name check (unrm free on PyPI/Homebrew).
