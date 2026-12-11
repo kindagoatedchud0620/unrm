@@ -1,0 +1,293 @@
+"""Event model and the per-file state machine (design §2.3 with R1-R7).
+
+States are immutable tuples: ("U",) unknown, ("A",) absent, ("E", text) exact,
+("P", {line_no: text}, total_or_None) partial. Text is the file decoded as UTF-8 with
+surrogateescape, so encode(text) gives back the exact bytes.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
+from datetime import datetime
+from fnmatch import fnmatchcase
+from pathlib import Path
+from typing import Any
+
+from unrm.engine.api import Origin, Source
+from unrm.engine.paths import group_key, under
+
+State = tuple[Any, ...]
+UNKNOWN: State = ("U",)
+ABSENT: State = ("A",)
+OUTSIDE = "changed outside Claude before this edit"
+
+
+@dataclass(slots=True)
+class Ev:
+    kind: str
+    path: str | None  # canonical key; None for multi-path ops
+    source: Source
+    data: Any = None
+    ts: datetime | None = None  # the record's own time (Version.ts)
+    origin: Origin | None = None
+    confirmed: bool = True
+    soft: bool = False  # only applies to paths already tracked
+    command: str | None = None
+    note: str | None = None
+    warnings: tuple[str, ...] = ()
+    ots: datetime | None = None  # ordering time: own or inherited from earlier in the transcript
+
+
+@dataclass(slots=True)
+class Draft:
+    state: State
+    ev: Ev
+    source: Source
+    note: str | None = None
+    warnings: tuple[str, ...] = ()
+    moved_to: str | None = None
+
+
+@dataclass
+class PathLog:
+    display: str
+    evs: list[Ev] = field(default_factory=list)
+    drafts: list[Draft] = field(default_factory=list)
+    state: State = UNKNOWN
+
+
+def enc(text: str) -> bytes:
+    return text.encode("utf-8", "surrogateescape")
+
+
+def dec(data: bytes) -> str:
+    return data.decode("utf-8", "surrogateescape")
+
+
+def read_blob(p: Path) -> str | None:
+    try:
+        with open(p, "rb") as f:
+            return dec(f.read())
+    except OSError:
+        return None
+
+
+def apply_hunks(text: str, hunks: Iterable[Mapping[str, Any]]) -> str | None:
+    """Apply unified hunks with strict context matching; None if they don't fit."""
+    lines = text.split("\n")
+    out: list[str] = []
+    pos = 0
+    try:
+        for h in sorted(hunks, key=lambda h: int(h["oldStart"])):
+            old = [x[1:] for x in h["lines"] if x[:1] in (" ", "-")]
+            new = [x[1:] for x in h["lines"] if x[:1] in (" ", "+")]
+            start = int(h["oldStart"]) - (1 if old else 0)
+            if start < pos or lines[start : start + len(old)] != old:
+                return None
+            out += lines[pos:start] + new
+            pos = start + len(old)
+    except (KeyError, TypeError, ValueError):
+        return None
+    return "\n".join(out + lines[pos:])
+
+
+def apply_ops(text: str, ops: list[tuple[str, str, bool]]) -> tuple[str | None, str | None]:
+    """Edit/MultiEdit string replacement. Returns (new_text, failure_note)."""
+    for old, new, replace_all in ops:
+        if old == "":
+            if text != "":
+                return None, "empty old_string on a non-empty file; state unknown"
+            text = new
+            continue
+        n = text.count(old)
+        if n == 0:
+            return None, "old_string not found; state unknown"
+        if n > 1 and not replace_all:
+            return None, "old_string not unique; state unknown"
+        text = text.replace(old, new) if replace_all else text.replace(old, new, 1)
+    return text, None
+
+
+def ranges(lines: Mapping[int, str]) -> tuple[tuple[int, int], ...]:
+    out: list[tuple[int, int]] = []
+    for n in sorted(lines):
+        if out and out[-1][1] == n - 1:
+            out[-1] = (out[-1][0], n)
+        else:
+            out.append((n, n))
+    return tuple(out)
+
+
+def partial_text(state: State) -> str:
+    """PARTIAL content convention shared with cli.safety.render_partial: the known lines only,
+    in order, each with its own line ending (the file's last line may have none)."""
+    _, lines, _total, no_nl = state
+    return "".join(lines[n] + ("" if n == no_nl else "\n") for n in sorted(lines))
+
+
+def step(state: State, ev: Ev) -> tuple[State, list[Draft]]:
+    """Apply one single-path event. Returns the new state and the versions it emits."""
+    k, src = ev.kind, ev.source
+    w = ev.warnings
+    if k == "full":
+        body, base = ev.data
+        drafts: list[Draft] = []
+        if base is not None and state != ("E", base):
+            warn = (OUTSIDE,) if state[0] == "E" else ()
+            drafts.append(Draft(("E", base), ev, Source.ORIGINAL_FILE, warnings=warn))
+        text: str | None = read_blob(body) if isinstance(body, Path) else body
+        if text is None:
+            return state, drafts
+        if src is Source.FILE_HISTORY and state[0] == "E" and state[1] != text:
+            w = (*w, "changed outside Claude (file-history backup differs)")
+        new: State = ("E", text)
+        return new, [*drafts, Draft(new, ev, src, ev.note, w)]
+    if k == "edit":
+        base, ops, hunks, user_modified = ev.data
+        drafts = []
+        if base is not None and state != ("E", base):
+            warn = (OUTSIDE,) if state[0] == "E" else ()
+            drafts.append(Draft(("E", base), ev, Source.ORIGINAL_FILE, warnings=warn))
+            state = ("E", base)
+        if state[0] != "E":
+            note: str | None = "edit on a file never seen in full; state unknown"
+            if state[0] == "A" and ops and ops[0][0] == "":
+                text, _ = apply_ops("", ops)
+                if text is not None:
+                    return ("E", text), [*drafts, Draft(("E", text), ev, src, ev.note, w)]
+            return UNKNOWN, [*drafts, Draft(UNKNOWN, ev, src, note, w)]
+        cur = state[1]
+        if user_modified and hunks:
+            text, note = apply_hunks(cur, hunks), "structuredPatch did not apply; state unknown"
+            src = Source.STRUCTURED_PATCH
+        else:
+            text, note = apply_ops(cur, ops)
+            if text is not None and hunks:
+                check = apply_hunks(cur, hunks)
+                # shortcut: a difference only in the final newline is trusted to the exact
+                # string ops (jsdiff's "\ No newline" markers), revisit if verify disagrees
+                if check is None or check.rstrip("\n") != text.rstrip("\n"):
+                    text, note = None, "structuredPatch disagrees with the edit; state unknown"
+        if text is None:
+            return UNKNOWN, [*drafts, Draft(UNKNOWN, ev, src, note, w)]
+        new = ("E", text)
+        return new, [*drafts, Draft(new, ev, src, ev.note, w)]
+    if k == "hunks":
+        if state[0] == "E":
+            text = apply_hunks(state[1], ev.data)
+            if text is not None:
+                return ("E", text), [Draft(("E", text), ev, src, ev.note, w)]
+        return UNKNOWN, [Draft(UNKNOWN, ev, src, "bashEditDiff did not apply; state unknown", w)]
+    if k == "range":
+        start, lines, total = ev.data
+        got = {start + i: line for i, line in enumerate(lines)}
+        if state[0] == "E":
+            have = state[1].split("\n")
+            if all(n - 1 < len(have) and have[n - 1] == t for n, t in got.items()) and (
+                total is None or total == len(have)
+            ):
+                return state, [Draft(state, ev, src, "range read agrees with known text", w)]
+            w = (*w, "changed outside Claude (range read differs)")
+            state = UNKNOWN
+        last = start + len(lines) - 1
+        no_nl = None
+        if lines and (total is None or last == total):
+            if lines[-1] == "" and len(lines) > 1:
+                del got[last]  # the empty piece after the file's final newline
+            else:
+                no_nl = last
+        if state[0] == "P" and state[2] == total:
+            got = {**state[1], **got}
+            no_nl = no_nl or state[3]
+        new = ("P", got, total, no_nl)
+        return new, [Draft(new, ev, src, ev.note, w)]
+    if k == "set":
+        new = ev.data
+        return new, [Draft(new, ev, src, ev.note, w)]
+    if k in ("absent", "rm"):
+        return ABSENT, [Draft(ABSENT, ev, src, ev.note, w, moved_to=ev.data)]
+    # "unknown", "binary"
+    return UNKNOWN, [Draft(UNKNOWN, ev, src, ev.note, w)]
+
+
+def _glob_match(pattern: str, key: str, recursive: bool) -> bool:
+    pp, kp = pattern.split("/"), key.split("/")
+    if len(kp) < len(pp) or (len(kp) > len(pp) and not recursive):
+        return False
+    return all(fnmatchcase(k, p) for k, p in zip(kp, pp, strict=False))
+
+
+def run(events: Iterable[Ev]) -> dict[str, PathLog]:
+    """Global replay in merged order. Multi-path ops (rm -r, globs, mv, cp) expand here
+    against the paths tracked at that moment."""
+    logs: dict[str, PathLog] = {}
+
+    def apply(path: str, ev: Ev) -> None:
+        gk = group_key(path)
+        log = logs.get(gk)
+        if log is None:
+            if ev.soft:
+                return
+            log = logs[gk] = PathLog(path)
+        log.display = path
+        log.evs.append(ev)
+        log.state, drafts = step(log.state, ev)
+        log.drafts += drafts
+
+    def derived(ev: Ev, kind: str, path: str, data: Any = None) -> Ev:
+        return Ev(
+            kind,
+            path,
+            ev.source,
+            data,
+            ev.ts,
+            ev.origin,
+            ev.confirmed,
+            False,
+            ev.command,
+            ev.note,
+            ev.warnings,
+            ev.ots,
+        )
+
+    for ev in events:
+        k = ev.kind
+        if k in ("rm_tree", "rmglob"):
+            recursive = ev.data
+            if k == "rm_tree":
+                pk = group_key(ev.path or "")
+                hits = [g for g in logs if g == pk or (recursive and under(g, pk))]
+            else:
+                pat = group_key(ev.path or "")
+                hits = [g for g in logs if _glob_match(pat, g, recursive)]
+            for g in hits:
+                apply(logs[g].display, derived(ev, "rm", logs[g].display))
+        elif k in ("mv", "cp"):
+            srcs, dst, into = ev.data
+            dk = group_key(dst)
+            if into is None and any(under(g, dk) for g in logs):
+                into = True
+            for s in srcs:
+                sk, s = group_key(s), s.rstrip("/")
+                base = dst.rstrip("/") + ("/" + s.rsplit("/", 1)[-1] if into else "")
+                moves = [g for g in logs if g == sk or under(g, sk)]
+                for g in moves:
+                    disp = logs[g].display
+                    target = base + disp[len(s) :]
+                    st = logs[g].state
+                    if k == "mv":
+                        apply(disp, derived(ev, "rm", disp, target))
+                    apply(target, derived(ev, "set", target, st))
+        elif ev.path is not None:
+            apply(ev.path, ev)
+    return logs
+
+
+def replay_path(evs: list[Ev]) -> list[Draft]:
+    """Re-run one path's recorded events (used to re-materialize dropped content)."""
+    state, out = UNKNOWN, []
+    for ev in evs:
+        state, drafts = step(state, ev)
+        out += drafts
+    return out
