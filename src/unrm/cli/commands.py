@@ -135,7 +135,8 @@ def _e(s: object) -> str:
 def _scan(c: Ctx, flt: Filter | None = None) -> Index:
     if not c.claude_dir.is_dir():
         c.err.print(
-            f"unrm: claude dir not found: {_e(c.claude_dir)} (set --claude-dir or UNRM_CLAUDE_DIR)"
+            f"unrm: claude dir not found: {_e(c.claude_dir)} "
+            "(set --claude-dir, UNRM_CLAUDE_DIR or CLAUDE_CONFIG_DIR)"
         )
         raise typer.Exit(USAGE)
     index = api.scan(c.claude_dir, flt)
@@ -732,7 +733,9 @@ def root(
     claude_dir: Annotated[
         Path,
         typer.Option(
-            "--claude-dir", envvar="UNRM_CLAUDE_DIR", help="Claude Code data folder (read-only)."
+            "--claude-dir",
+            envvar=["UNRM_CLAUDE_DIR", "CLAUDE_CONFIG_DIR"],
+            help="Claude Code data folder (read-only). Falls back to $CLAUDE_CONFIG_DIR.",
         ),
     ] = Path("~/.claude"),
     as_json: JsonOpt = False,

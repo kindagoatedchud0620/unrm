@@ -468,3 +468,14 @@ def test_show_escapes_path_note_and_diff(env) -> None:
     eng.index.files[p] = record(p, [ver(p, b"a\n"), ver(p, b"\x1b[31mb\n", minutes=1)])
     out = run("show", p).stdout
     assert "\x1b" not in out and "\x07" not in out and "\\x1b" in out
+
+
+def test_claude_config_dir_env_is_default(tmp_path, monkeypatch) -> None:
+    from typer.testing import CliRunner
+
+    from unrm.cli.commands import app
+
+    monkeypatch.delenv("UNRM_CLAUDE_DIR", raising=False)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "nowhere"))
+    res = CliRunner().invoke(app, ["doctor"])
+    assert "nowhere" in res.output

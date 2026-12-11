@@ -352,7 +352,11 @@ def doctor(claude_dir: Path, index: Index | None = None) -> DoctorReport:
         if age >= keep - 3:
             warnings.append(
                 f"oldest log is {age} days old; Claude Code prunes logs after ~{keep} days"
-                + ("" if days is not None else " (unset - default 30 per docs; unverified)")
+                + (
+                    ""
+                    if days is not None
+                    else " (cleanupPeriodDays unset; Claude Code default is 30)"
+                )
             )
     if st.garbled:
         warnings.append(f"{st.garbled} transcript lines could not be decoded")
