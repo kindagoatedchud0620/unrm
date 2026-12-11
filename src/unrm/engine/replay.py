@@ -8,6 +8,10 @@ surrogateescape, so encode(text) gives back the exact bytes.
 
 from __future__ import annotations
 
+import os
+import re
+import stat
+from bisect import bisect_left, insort
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -16,12 +20,13 @@ from pathlib import Path
 from typing import Any
 
 from unrm.engine.api import Origin, Source
-from unrm.engine.paths import group_key, under
+from unrm.engine.paths import group_key
 
 State = tuple[Any, ...]
 UNKNOWN: State = ("U",)
 ABSENT: State = ("A",)
 OUTSIDE = "changed outside Claude before this edit"
+_GLOB = re.compile(r"[*?\[]")
 
 
 @dataclass(slots=True)
@@ -56,6 +61,7 @@ class PathLog:
     evs: list[Ev] = field(default_factory=list)
     drafts: list[Draft] = field(default_factory=list)
     state: State = UNKNOWN
+    bases: dict[str, set[str]] = field(default_factory=dict)  # originalFile text -> sessions
 
 
 def enc(text: str) -> bytes:
@@ -66,12 +72,24 @@ def dec(data: bytes) -> str:
     return data.decode("utf-8", "surrogateescape")
 
 
+_O_BLOB = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+
+
 def read_blob(p: Path) -> str | None:
+    """A file-history blob: never through a symlink, only a regular file (checked on the fd)."""
     try:
-        with open(p, "rb") as f:
+        fd = os.open(p, _O_BLOB | getattr(os, "O_BINARY", 0))
+    except (OSError, ValueError):
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        with os.fdopen(fd, "rb", closefd=False) as f:
             return dec(f.read())
     except OSError:
         return None
+    finally:
+        os.close(fd)
 
 
 def apply_hunks(text: str, hunks: Iterable[Mapping[str, Any]]) -> str | None:
@@ -219,10 +237,27 @@ def _glob_match(pattern: str, key: str, recursive: bool) -> bool:
     return all(fnmatchcase(k, p) for k, p in zip(kp, pp, strict=False))
 
 
+def _looks_like_file(path: str) -> bool:
+    """R7 heuristic for `mv f dst` onto an untracked dst: a dotted name is a rename target.
+    shortcut: `mv f Makefile2` counts as ambiguous (dst unknown), revisit if users report it."""
+    return "." in path.rsplit("/", 1)[-1].lstrip(".")
+
+
+AMBIGUOUS = "moved by Bash mv; the destination may be a directory, so its new path is unknown"
+UNTRACKED_SRC = "overwritten by Bash mv/cp from an untracked file; state unknown"
+SKEW = "timestamps disagree with content (an earlier-ordered edit started from this text)"
+
+
 def run(events: Iterable[Ev]) -> dict[str, PathLog]:
     """Global replay in merged order. Multi-path ops (rm -r, globs, mv, cp) expand here
     against the paths tracked at that moment."""
     logs: dict[str, PathLog] = {}
+    keys: list[str] = []  # sorted group keys: prefix lookups without scanning every path
+
+    def subtree(pk: str, self_too: bool = True) -> list[str]:
+        lo = pk.rstrip("/") + "/"
+        out = keys[bisect_left(keys, lo) : bisect_left(keys, lo[:-1] + "0")]  # "0" follows "/"
+        return [pk, *out] if self_too and pk in logs else out
 
     def apply(path: str, ev: Ev) -> None:
         gk = group_key(path)
@@ -231,12 +266,30 @@ def run(events: Iterable[Ev]) -> dict[str, PathLog]:
             if ev.soft:
                 return
             log = logs[gk] = PathLog(path)
+            insort(keys, gk)
         log.display = path
         log.evs.append(ev)
-        log.state, drafts = step(log.state, ev)
+        prev = log.state
+        log.state, drafts = step(prev, ev)
+        if ev.kind in ("full", "edit") and ev.origin is not None:
+            sid = ev.origin.session_id
+            base = ev.data[1] if ev.kind == "full" else ev.data[0]
+            # RT-09: our text equals what another session's earlier-ordered edit started from,
+            # so this event really came first (clock skew); don't call the result exact.
+            if (
+                ev.kind == "full"
+                and log.state[0] == "E"
+                and log.state != prev
+                and (base is None or prev != ("E", base))
+                and log.bases.get(log.state[1], {sid}) - {sid}
+            ):
+                log.state = UNKNOWN
+                drafts[-1] = Draft(UNKNOWN, ev, drafts[-1].source, SKEW, ev.warnings)
+            if isinstance(base, str):
+                log.bases.setdefault(base, set()).add(sid)
         log.drafts += drafts
 
-    def derived(ev: Ev, kind: str, path: str, data: Any = None) -> Ev:
+    def derived(ev: Ev, kind: str, path: str, data: Any = None, note: str | None = None) -> Ev:
         return Ev(
             kind,
             path,
@@ -247,7 +300,7 @@ def run(events: Iterable[Ev]) -> dict[str, PathLog]:
             ev.confirmed,
             False,
             ev.command,
-            ev.note,
+            note or ev.note,
             ev.warnings,
             ev.ots,
         )
@@ -258,25 +311,41 @@ def run(events: Iterable[Ev]) -> dict[str, PathLog]:
             recursive = True if k == "unknown_tree" else ev.data
             pk = group_key(ev.path or "")
             if k.endswith("_tree"):
-                hits = [g for g in logs if g == pk or (recursive and under(g, pk))]
+                hits = subtree(pk) if recursive else [pk] if pk in logs else []
             else:
-                hits = [g for g in logs if _glob_match(pk, g, recursive)]
+                parts = pk.split("/")
+                lit = next((i for i, x in enumerate(parts) if _GLOB.search(x)), len(parts))
+                pool = subtree("/".join(parts[:lit]) or "/", False) if lit > 1 else keys
+                hits = [g for g in pool if _glob_match(pk, g, recursive)]
             kind = "rm" if k.startswith("rm") else "unknown"
             for g in hits:
                 apply(logs[g].display, derived(ev, kind, logs[g].display))
         elif k in ("mv", "cp"):
             srcs, dst, into = ev.data
             dk = group_key(dst)
-            if into is None and any(under(g, dk) for g in logs):
+            if into is None and subtree(dk, False):
                 into = True
             for s in srcs:
                 sk, s = group_key(s), s.rstrip("/")
                 base = dst.rstrip("/") + ("/" + s.rsplit("/", 1)[-1] if into else "")
-                moves = [g for g in logs if g == sk or under(g, sk)]
+                bk = group_key(base)
+                moves = subtree(sk)
+                if not moves:  # RT-01: untracked source, so the target's content is unknown
+                    for g in subtree(bk):
+                        disp = logs[g].display
+                        apply(disp, derived(ev, "unknown", disp, note=UNTRACKED_SRC))
+                    continue
+                # R7/RT-04: a tracked file moved onto an untracked, undotted name may have gone
+                # into a directory; never fabricate a file there.
+                ambiguous = into is None and bk not in logs and not _looks_like_file(base)
                 for g in moves:
                     disp = logs[g].display
                     target = base + disp[len(s) :]
                     st = logs[g].state
+                    if g == sk and ambiguous:
+                        if k == "mv":
+                            apply(disp, derived(ev, "rm", disp, None, AMBIGUOUS))
+                        continue
                     if k == "mv":
                         apply(disp, derived(ev, "rm", disp, target))
                     apply(target, derived(ev, "set", target, st))

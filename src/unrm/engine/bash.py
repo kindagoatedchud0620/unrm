@@ -6,6 +6,7 @@ parse() turns one Bash tool command into file operations on canonical paths:
   ("heredoc", path, body, quoted)  `cat > f <<'EOF'` (only `cat`, one `>` target)
   ("untracked", path, soft)        some unknown write; soft = only matters if path is tracked
   ("tree", dir)                    repo-wide git command: every tracked path under dir (soft)
+  ("untrackedtree", path)          operand of an unknown command: path and all under it (soft)
   ("untrackedglob", pattern, rec)  soft untracked for tracked paths matching a glob
 """
 
@@ -27,6 +28,8 @@ _FD = re.compile(r"(?<![\w$&>])\d+(?=>)")
 _FRAGMENT = re.compile(r"[\w.~+@%-]*[./][\w./~+@%-]*")
 _GLOB = re.compile(r"[*?\[]")
 _MAX_FRAGMENTS = 2000
+_CWD_OPTS = frozenset(["--cwd", "--chdir", "--workdir", "--working-directory"])
+_FIND_END = frozenset([";", "+", "\\;", "';'", '";"'])
 
 READ_ONLY = frozenset(
     [
@@ -88,6 +91,9 @@ READ_ONLY = frozenset(
         "exit",
         "pushd",
         "popd",
+        "mkdir",
+        "open",  # launchers: the app they start is an outside editor, not this command
+        "xdg-open",
     ]
 )
 GIT_READ_ONLY = frozenset(
@@ -136,6 +142,9 @@ MANIFESTS = (
 )
 _ASSIGN = re.compile(r"^([A-Za-z_]\w*)=(.*)$", re.S)
 _VAR = re.compile(r"\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))")
+_KEYWORDS = frozenset(
+    ["do", "done", "then", "else", "elif", "fi", "if", "while", "until", "esac", "!", "{", "}"]
+)
 _WRAPPERS = frozenset({"sudo", "command", "nohup", "time", "env", "exec", "builtin"})
 
 
@@ -205,7 +214,11 @@ def _tokens(script: str) -> list[str] | None:
         tok = m.group(0)
         if tok[0] in " \t\r":
             continue
-        out.append(tok if tok[0] in ";&|<>()\n" else _unquote(tok))
+        if tok[0] in ";&|<>()\n":
+            out.append(tok)
+        else:  # a quoted/escaped `\(` or `\;` stays raw so it is never read as an operator
+            word = _unquote(tok)
+            out.append(tok if _is_punct(word) else word)
     return out
 
 
@@ -321,6 +334,10 @@ def _command(
     res: Parsed,
 ) -> str | None:
     """Interpret one simple command; returns the cwd for the next one."""
+    while words and words[0] in _KEYWORDS:  # `do rm x`, `then cp a b`, `done`, `fi`
+        words = words[1:]
+    if words[:1] in (["for"], ["case"], ["select"]):  # `for f in a b`: a header, not a command
+        words = []
     while words and re.match(r"^[A-Za-z_]\w*=", words[0]):
         words = words[1:]
     while words and words[0] in _WRAPPERS:
@@ -351,9 +368,10 @@ def _command(
         else:
             res.ops.append(("untracked", p, True))
 
-    if not ok:
+    if not ok:  # subshell: cwd unknown, so only a known read-only command is let through
         res.unparsed += 1
-        _catch_all(words, "".join(b for _, b in docs), cwd, res)
+        if not _read_only(name, words):
+            _catch_all(words, "".join(b for _, b in docs), cwd, res)
         return cwd
     if not words or name == "export":
         return cwd
@@ -406,8 +424,8 @@ def _command(
 def _git_repo_wide(sub: str, args: list[str]) -> bool:
     if sub in GIT_REPO_WIDE:
         return True
-    if sub == "stash":
-        return args[:1] in (["pop"], ["apply"])
+    if sub == "stash":  # plain/push/save revert the working tree, pop/apply rewrite it
+        return not args or args[0].startswith("-") or args[0] in ("push", "save", "pop", "apply")
     if sub == "reset":
         return "--hard" in args
     if sub == "checkout":  # `checkout <branch>`; `checkout -- f` / `checkout -b new` name no files
@@ -425,8 +443,17 @@ def _read_only(name: str, words: list[str]) -> bool:
         )
     if name == "awk":
         return "-i" not in words and "inplace" not in words
-    if name == "find":
-        return not ({"-delete", "-exec", "-execdir", "-ok", "-okdir"} & set(words))
+    if name == "find":  # read-only unless it deletes or runs a command that may write
+        if "-delete" in words:
+            return False
+        for i, w in enumerate(words):
+            if w in ("-exec", "-execdir", "-ok", "-okdir"):
+                sub = words[i + 1 :]
+                end = next((j for j, x in enumerate(sub) if x in _FIND_END), len(sub))
+                sub = sub[:end]
+                if not sub or not _read_only(posixpath.basename(sub[0]), sub):
+                    return False
+        return True
     return name in READ_ONLY
 
 
@@ -480,15 +507,22 @@ def _mv_cp(verb: str, args: list[str], cwd: str | None, res: Parsed) -> None:
 def _catch_all(words: list[str], body: str, cwd: str | None, res: Parsed) -> None:
     """R4: an unknown command may write any path it names; mark them (soft) untracked."""
     seen: set[str] = set()
-    cands = [w for w in words if not w.startswith("-")]
-    for w in words:
-        cands += _FRAGMENT.findall(w)
-    cands += _FRAGMENT.findall(body)[:_MAX_FRAGMENTS]
-    for w in cands:
+    # RT-03: a plain operand may be a directory the command rewrites (`black src/`, `prettier
+    # -w .`), so it taints every tracked path under it. shortcut: read-only tools not in
+    # READ_ONLY (`pytest tests/`) taint too; add them to READ_ONLY when they cost real exacts.
+    # The value of an option that only sets a working dir (`--cwd .`) is not a target tree.
+    for i, w in enumerate(words):
+        cwd_val = i > 0 and words[i - 1] in _CWD_OPTS
+        p = None if w.startswith("-") or cwd_val else _resolve(w, cwd)
+        if p is not None and p != "/" and p not in seen:
+            seen.add(p)
+            res.ops.append(("untrackedtree", p))
+    frags = [f for w in words for f in _FRAGMENT.findall(w)]
+    for w in frags + _FRAGMENT.findall(body)[:_MAX_FRAGMENTS]:
         w = w.strip(".,:;") if not w.startswith(".") else w.rstrip(",:;")
-        if w in seen or not w or w in (".", ".."):
+        if not w or w in (".", ".."):
             continue
-        seen.add(w)
         p = _resolve(w, cwd)
-        if p is not None:
+        if p is not None and p not in seen:
+            seen.add(p)
             res.ops.append(("untracked", p, True))

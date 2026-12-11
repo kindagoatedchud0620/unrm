@@ -6,6 +6,7 @@ Design §1.2-1.3 with R1 (errors), R3 (unconfirmed), R4 (outside writers), R5 (R
 
 from __future__ import annotations
 
+import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -64,12 +65,16 @@ _PREFIX = re.compile(r"^\s*(\d+)(?:\t|→)(.*)$", re.S)
 _REMINDER = re.compile(r"\n*<system-reminder>.*?</system-reminder>\s*\Z", re.S)
 _HINT_PATH = re.compile(r"(?:[A-Za-z]:)?[\w.~+@%-]*/[\w./~+@%-]+")
 _MISSING = object()
+READ_LINE_CAP = 2000
+DUP_CONFLICT = "a duplicate record with the same id but different content was ignored"
+_CUT_MARKS = ("[truncated]", "... (truncated)")
 
 
 def _unknown_with_path(line: bytes) -> bool:
-    """A record type we don't know that names a file: decode it so unknown_shapes counts it."""
+    """A record type we don't know that names a file: decode it so unknown_shapes counts it.
+    Spaced JSON (not what Claude Code writes) fails safe: any file-path key means decode."""
     if not line.startswith(b'{"type":"'):
-        return False
+        return b'": ' in line[:200] and any(k in line for k in FILE_PATH_KEYS)
     end = line.find(b'"', 9)
     return (
         end > 0
@@ -78,14 +83,20 @@ def _unknown_with_path(line: bytes) -> bool:
     )
 
 
+def _fingerprint(data: bytes) -> int:
+    """Cheap identity for duplicate checks: length plus both ends.
+    shortcut: a same-length change only in the middle of a >16 KiB line is missed."""
+    return hash((len(data), data[:8192], data[-8192:]))
+
+
 def parse_ts(v: Any) -> datetime | None:
     if not isinstance(v, str):
         return None
     try:
         d = datetime.fromisoformat(v[:-1] + "+00:00" if v.endswith("Z") else v)
-    except ValueError:
+        return d.replace(tzinfo=timezone.utc) if d.tzinfo is None else d.astimezone(timezone.utc)
+    except (ValueError, OverflowError):  # unparsable or out of range after the UTC shift
         return None
-    return d.replace(tzinfo=timezone.utc) if d.tzinfo is None else d.astimezone(timezone.utc)
 
 
 def strip_read_prefixes(text: str) -> tuple[int, list[str]] | None:
@@ -113,7 +124,9 @@ def _text_of(content: Any) -> str:
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        return "".join(b.get("text", "") for b in content if isinstance(b, dict))
+        return "".join(
+            t for b in content if isinstance(b, dict) and isinstance(t := b.get("text", ""), str)
+        )
     return ""
 
 
@@ -131,9 +144,12 @@ def _s(d: Any, key: str) -> str | None:
 class Scanner:
     def __init__(self, claude_dir: Path, stats: ScanStats) -> None:
         self.claude_dir = claude_dir
+        self.fh_root = os.path.realpath(claude_dir / "file-history")
         self.stats = stats
-        self.uuids: set[str] = set()
+        self.uuids: dict[str, int] = {}  # uuid -> hash of its first line
         self.results: set[str] = set()
+        self.block_hash: dict[str, int] = {}  # tool_use_id -> hash of its first block(s)
+        self.conflicts: set[str] = set()  # uuids / tool_use_ids whose duplicates disagree
         self.fh_seen: set[tuple[Any, ...]] = set()
         self.missing_blobs: set[tuple[str, str]] = set()
         # tool_use_id -> (name, input, cwd, ts, ots, tidx, line, block, rec, session, transcript)
@@ -161,7 +177,8 @@ class Scanner:
                 if not (
                     b'"tool_use"' in line
                     or b'"tool_result"' in line
-                    or b'"type":"file-history-' in head
+                    or b'"file-history-' in head
+                    or b'"file-history-' in line[-160:]  # key order changed: type last
                     or b'"edited_text_file"' in line[:1024]
                     or _unknown_with_path(line)
                 ):
@@ -177,12 +194,21 @@ class Scanner:
                 st.parsed += 1
                 uuid = rec.get("uuid")
                 if isinstance(uuid, str):
-                    if uuid in self.uuids:
+                    # real duplicates (resumed/forked sessions) are byte-identical copies
+                    h = _fingerprint(line.rstrip())
+                    first = self.uuids.get(uuid)
+                    if first is not None:
                         st.duplicates += 1
+                        if first != h:
+                            self._conflict(uuid, rec)
                         continue
-                    self.uuids.add(uuid)
+                    self.uuids[uuid] = h
                 typ = rec.get("type")
-                ts = parse_ts(rec.get("timestamp"))
+                typ = typ if isinstance(typ, str) else repr(typ)
+                raw_ts = rec.get("timestamp")
+                ts = parse_ts(raw_ts)
+                if ts is None and raw_ts is not None:
+                    st.skipped["bad_timestamp"] += 1
                 if ts is not None:
                     last_ts = ts
                     if st.oldest is None or ts < st.oldest:
@@ -204,7 +230,7 @@ class Scanner:
                 elif typ in ("file-history-snapshot", "file-history-delta"):
                     self._file_history(ctx, evs)
                 elif typ not in KNOWN_TYPES and any(k in rec for k in FILE_KEYS):
-                    st.unknown_shapes[str(typ)] += 1
+                    st.unknown_shapes[typ] += 1
 
     def finish(self) -> list[list[Ev]]:
         """Turn tool_uses that never got a result into unconfirmed events (R3)."""
@@ -215,9 +241,37 @@ class Scanner:
             origin = self._origin(tp, line, sid, rec, tid, cwd)
             self._emit(self.per[tidx], name, inp, cwd, {}, _MISSING, origin, ts, ots, False)
         self.pending.clear()
+        bad = self.conflicts
         for evs in self.per:
             evs.sort(key=lambda e: e.origin.line if e.origin else 0)
+            for e in evs if bad else ():
+                o = e.origin
+                if o is not None and (o.uuid in bad or o.tool_use_id in bad):
+                    e.warnings = (*e.warnings, DUP_CONFLICT)
         return self.per
+
+    def _conflict(self, key: str, rec: Any) -> None:
+        """A duplicate id whose content differs from the first copy: keep the first, warn."""
+        self.stats.skipped["dup_conflict"] += 1
+        self.conflicts.add(key)
+        msg = rec.get("message") if isinstance(rec, dict) else None
+        content = msg.get("content") if isinstance(msg, dict) else None
+        for b in content if isinstance(content, list) else []:
+            tid = (b.get("id") or b.get("tool_use_id")) if isinstance(b, dict) else None
+            if isinstance(tid, str):
+                self.conflicts.add(tid)
+
+    def _dup_block(self, tid: str, b: Any) -> bool:
+        """True if tool id tid was seen before (counted); flags it if the block differs."""
+        h = _fingerprint(orjson.dumps(b))
+        first = self.block_hash.get(tid)
+        if first is None and tid not in self.results:
+            self.block_hash[tid] = h
+            return False
+        self.stats.duplicates += 1
+        if first is not None and first != h:
+            self._conflict(tid, None)
+        return True
 
     # --- records ----------------------------------------------------------------
     @staticmethod
@@ -245,8 +299,7 @@ class Scanner:
             tid, name = b.get("id"), b.get("name")
             if not isinstance(tid, str) or not isinstance(name, str):
                 continue
-            if tid in self.pending or tid in self.results:
-                self.stats.duplicates += 1
+            if self._dup_block(tid, b):
                 continue
             name = "Bash" if name == "bash" else name
             inp = b.get("input") if isinstance(b.get("input"), dict) else {}
@@ -265,6 +318,7 @@ class Scanner:
             if not isinstance(tid, str):
                 continue
             if tid in self.results:
+                # shortcut: a re-used result id is not compared (its tool_use is), add if seen
                 self.stats.duplicates += 1
                 continue
             self.results.add(tid)
@@ -305,7 +359,7 @@ class Scanner:
         origin = self._origin(tp, line, sid, rec, None, cwd)
         for key, b in filehistory.entries(rec):
             name = b.get("backupFileName")
-            dk = (sid, key, b.get("version"), name)
+            dk = (sid, key, repr(b.get("version")), repr(name))
             if dk in self.fh_seen:  # snapshots are cumulative: apply each backup once
                 continue
             self.fh_seen.add(dk)
@@ -322,7 +376,11 @@ class Scanner:
                 )
                 continue
             blob = filehistory.blob_path(self.claude_dir, sid, name)
-            if blob is None or not blob.is_file():
+            state = filehistory.blob_state(blob, self.fh_root)
+            if state == "unsafe":
+                self.stats.skipped["unsafe_blob"] += 1
+                continue
+            if state != "ok":
                 self.missing_blobs.add((sid, str(name)))
                 self.stats.skipped["missing_backup"] += 1
                 continue
@@ -461,6 +519,11 @@ class Scanner:
             st.skipped["read_unparsed"] += 1
             return
         first, lines = got
+        # R5: the Read tool cuts lines at its per-line cap, so a line that long may be cut short.
+        # shortcut: the cut marker is unverified on real logs; any line >= the cap is distrusted.
+        if any(len(x) >= READ_LINE_CAP or x.endswith(_CUT_MARKS) for x in lines):
+            st.skipped["read_truncated"] += 1
+            return
         ranged = "offset" in inp or "limit" in inp
         if first == 1 and not ranged and len(lines) < 2000:
             ev("full", p, Source.READ, ("\n".join(lines), None))
@@ -488,7 +551,8 @@ class Scanner:
         kw = {"command": cmd, "warnings": warn}
         diffed: set[str] = set()
         bed = tur_d.get("bashEditDiff")
-        for f in bed.get("files", []) if isinstance(bed, dict) else []:
+        files = bed.get("files") if isinstance(bed, dict) else None
+        for f in files if isinstance(files, list) else []:
             p = self._path(_s(f, "filePath"), cwd)
             if p and isinstance(f.get("hunks"), list):
                 diffed.add(p)
@@ -514,6 +578,9 @@ class Scanner:
                     ev("unknown", p, Source.BASH_UNTRACKED, note=note, **kw)
             elif k == "tree":
                 note = "repo-wide git command may have changed it; state unknown"
+                ev("unknown_tree", op[1], Source.BASH_UNTRACKED, note=note, **kw)
+            elif k == "untrackedtree" and op[1] not in diffed:
+                note = "may have been changed by Bash; state unknown"
                 ev("unknown_tree", op[1], Source.BASH_UNTRACKED, note=note, **kw)
             elif k == "untrackedglob":
                 note = "may have been changed by Bash; state unknown"

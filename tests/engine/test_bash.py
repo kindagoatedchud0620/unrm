@@ -10,7 +10,7 @@ def ops(cmd: str, cwd: str | None = CWD) -> list[tuple]:
 
 
 def hard(cmd: str) -> list[tuple]:
-    return [o for o in ops(cmd) if not (o[0] == "untracked" and o[2])]
+    return [o for o in ops(cmd) if not ((o[0] == "untracked" and o[2]) or o[0] == "untrackedtree")]
 
 
 def test_rm_operands_and_flags() -> None:
@@ -61,11 +61,11 @@ def test_redirects_and_catch_all() -> None:
     assert ops("echo hi > f.txt 2>&1") == [("untracked", "/w/p/f.txt", True)]
     assert ops("ls 2>/dev/null") == []
     assert ops("grep -n x a.py | head") == []
-    assert ("untracked", "/w/p/s.txt", True) in ops("sed -i '' 's/a/b/' s.txt")
+    assert ("untrackedtree", "/w/p/s.txt") in ops("sed -i '' 's/a/b/' s.txt")
     assert ops("sed -n 1,2p s.txt") == []
     inline = ops("python3 - <<'PY'\nopen('a.py','w').write('x')\nPY")
     assert ("untracked", "/w/p/a.py", True) in inline
-    assert ("untracked", "/w/p/g.py", True) in ops("git checkout -- g.py")
+    assert ("untrackedtree", "/w/p/g.py") in ops("git checkout -- g.py")
     assert ops("git status && git diff a.py") == []
 
 
@@ -107,3 +107,25 @@ def test_package_managers_touch_manifests() -> None:
     assert "/w/p/Cargo.lock" in {o[1] for o in ops("cargo update")}
     assert ("untrackedglob", "/w/p/requirements*.txt", False) in ops("pip-compile")
     assert not any(o[1] == "/w/p/package.json" for o in ops("npm run build"))
+
+
+def test_find_exec_and_mkdir_read_only() -> None:
+    assert ops(r"find . -name '*.py' -exec grep -l x {} \;") == []
+    assert ops("find src -type f -exec wc -l {} +") == []
+    assert ops("mkdir -p src/new") == [] and ops("open -a Editor .") == []
+    assert ("untrackedtree", "/w/p") in ops("find . -exec sed -i s/a/b/ {} +")
+    assert ("untrackedtree", "/w/p") in ops(r"find . -name x -exec rm {} \;")
+    assert ("untrackedtree", "/w/p") in ops("find . -delete")
+    assert ops("find . -maxdepth 1 \\( -name a -o -name b \\) 2>/dev/null | head") == []
+    assert ops("find . -exec grep -l x {} ';'") == []
+    launch = ops("$TERM_APP new --cwd . --name x")
+    assert ("untrackedtree", "/w/p") not in launch
+    assert ("untrackedtree", "/w/p") in ops("prettier --write .")
+
+
+def test_shell_keywords() -> None:
+    assert ops("for f in src/*.py; do wc -l $f; done") == []
+    assert ops("if [ -f a ]; then cat a; fi") == []
+    assert ops("for f in a b; do rm x.txt; done") == [("rm", "/w/p/x.txt", False)]
+    assert ("untrackedtree", "/w/p/src") in ops("if true; then black src; fi")
+    assert ops("n=$(grep -rl x . | wc -l)") == []
