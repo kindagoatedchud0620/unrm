@@ -1,19 +1,19 @@
 # unrm progress
 
-**Phase:** 4 — Verify (red-team, verifier, fresh-eyes running in parallel)
+**Phase:** 4 — Verify, round 2 (red-team + verifier re-checking @0eb681c)
 
 ## Done
-- Phase 0–2: skeleton, recon (docs/research/), design + critic revisions (docs/design.md), frozen APIs.
-- Phase 3: fixtures (55 scenarios), engine, CLI + safety layer, TUI — all merged to main.
-  222 tests green, ruff + mypy clean.
-- First real-log numbers (engine-builder, read-only): scan median 1.38 s warm (target ≤ 2.0 s);
-  verify 525/534 = 98.3% exact (to be investigated by verifier).
+- Phases 0–3: skeleton, recon, design (Gate 1 approved), fixtures, engine, CLI + safety, TUI.
+- Phase 4 round 1: red-team (17 items), verifier (8 mismatches explained), fresh-eyes (22 items).
+- Fix rounds: engine ×2, CLI/TUI ×1, all merged. RT-14/RT-15 accepted with reasons (docs/review/red-team.md).
+- Lead fixes: UNC canon idempotence, same-second restore roots, CLAUDE_CONFIG_DIR default,
+  retention default 30 verified in Claude Code docs, design doc superseded text marked.
+- Phase 5 prep: CI matrix + trusted-publishing release workflow (written, not run), release smoke test.
+- 309 tests green; ruff + mypy clean.
+- Real-log numbers (engine round 2): verify 99.19% (491 checked), stale_match 215; `list --json` 1.84 s median.
 
 ## Next
-- Triage Phase 4 findings → fix tasks → repeat until red-team items fixed/accepted, mismatches explained.
-- Phase 5: README, demo, CI, packaging → GATE 2.
+- Close remaining review items → Phase 5: README, demo tape, CHANGELOG, launch drafts → GATE 2.
 
-## Known issues
-- `restore --dry-run` output doesn't say clearly that nothing was written.
-- R8 rewind/branch barrier not implemented.
-- cleanupPeriodDays default (30) unverified.
+## Blockers
+- none
