@@ -1,15 +1,21 @@
 # unrm progress
 
-**Phase:** 3 — Build (Gate 1 approved 2026-12-10)
+**Phase:** 3 — Build (Gate 1 approved)
 
 ## Done
-- Phase 0: skeleton, CLAUDE.md, 10 agents, name check (unrm free on PyPI/Homebrew).
+- Phase 0: skeleton, CLAUDE.md, 10 agents, name check.
 - Phase 1: docs/research/log-format.md, docs/research/teardown.md.
-- Phase 2 draft: docs/design.md, src/unrm/engine/api.py, src/unrm/cli/safety.py.
+- Phase 2: docs/design.md (+ §10 critic revisions), frozen engine/api.py and cli/safety.py.
+- fixture-smith: tests/fixturegen.py, 55 scenarios, 65 tests green (commit fede667).
+
+## In progress (parallel, each in its own worktree)
+- engine-builder: src/unrm/engine/
+- cli-builder: src/unrm/cli/ + restore safety layer
+- tui-builder: src/unrm/tui/
 
 ## Next
-- Fold Plan-critic findings into design → GATE 1 (wait for user OK).
-- Phase 3: engine-builder, then cli-builder + tui-builder in parallel.
+- Merge one branch at a time (engine → cli → tui), full pytest + ruff after each.
+- Phase 4: red-team, verifier, fresh-eyes in parallel.
 
 ## Blockers
-- Waiting on Gate 1 approval before building engine/CLI/TUI.
+- none
