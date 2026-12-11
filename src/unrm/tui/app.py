@@ -322,7 +322,8 @@ class UnrmApp(App[None]):
             return
         cur = self._cursor_path()
         paths = sorted(self.marked) or ([cur] if cur else [])
-        versions = [b for p in paths if (b := self.index.files[p].best) is not None]
+        recs = [self.index.files[p] for p in paths]
+        versions = [safety.with_content(r, r.best) for r in recs if r.best is not None]
         if not versions:
             self.notify("Nothing rebuildable selected.", severity="warning")
             return
