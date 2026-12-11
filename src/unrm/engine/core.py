@@ -1,0 +1,341 @@
+"""Glue implementing engine/api.py: scan, content, version_at, unified_diff, verify, doctor."""
+
+from __future__ import annotations
+
+import difflib
+import hashlib
+import heapq
+import os
+import time
+from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import orjson
+
+from unrm.engine import discover
+from unrm.engine.api import (
+    DiskStatus,
+    DoctorReport,
+    FileRecord,
+    Filter,
+    Index,
+    Progress,
+    Quality,
+    ScanStats,
+    Source,
+    VerifyItem,
+    VerifyReport,
+    Version,
+)
+from unrm.engine.paths import canon, group_key, is_windows, under
+from unrm.engine.records import Scanner
+from unrm.engine.replay import Draft, PathLog, enc, partial_text, ranges, replay_path, run
+
+DISK_CAP = 50 * 1024 * 1024
+_MIN = datetime.min.replace(tzinfo=timezone.utc)
+_QUALITY = {"E": Quality.EXACT, "P": Quality.PARTIAL, "U": Quality.UNKNOWN, "A": Quality.ABSENT}
+_REMOVERS = (Source.BASH_RM, Source.BASH_MV)
+
+
+def _state_bytes(state: tuple[Any, ...]) -> bytes | None:
+    if state[0] == "E":
+        return enc(state[1])
+    if state[0] == "P":
+        return enc(partial_text(state))
+    return None
+
+
+def _read_disk(path: str) -> bytes | None:
+    """Bytes of a file on disk (read-only, capped), or None if unreadable/too large."""
+    try:
+        if os.path.getsize(path) > DISK_CAP:
+            return None
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def _on_disk(path: str) -> bool:
+    if is_windows(path) and os.name != "nt":
+        return False
+    try:
+        return os.path.lexists(path)
+    except (OSError, ValueError):
+        return False
+
+
+def _record(log: PathLog) -> FileRecord:
+    drafts = log.drafts
+    datas = [_state_bytes(d.state) for d in drafts]
+    best_i = None
+    for want in ("E", "P"):
+        for i in range(len(drafts) - 1, -1, -1):
+            if drafts[i].state[0] == want and drafts[i].ev.confirmed:
+                best_i = i
+                break
+        if best_i is not None:
+            break
+    versions: list[Version] = []
+    removed_by: Version | None = None
+    moved_to: str | None = None
+    sessions: list[str] = []
+    binary = False
+    for i, (d, data) in enumerate(zip(drafts, datas, strict=True)):
+        ev = d.ev
+        v = Version(
+            path=log.display,
+            ts=ev.ts,
+            source=d.source,
+            quality=_QUALITY[d.state[0]],
+            content=data if i == best_i else None,
+            size=None if data is None else len(data),
+            sha256=None if data is None else hashlib.sha256(data).hexdigest(),
+            confirmed=ev.confirmed,
+            known_lines=_known(d),
+            origin=ev.origin,
+            command=ev.command,
+            note=d.note,
+            warnings=d.warnings,
+        )
+        versions.append(v)
+        if d.source in _REMOVERS and d.state[0] == "A":
+            removed_by, moved_to = v, d.moved_to
+        elif d.state[0] in ("E", "P"):
+            removed_by = moved_to = None
+        binary |= ev.kind == "binary"
+        if ev.origin and ev.origin.session_id not in sessions:
+            sessions.append(ev.origin.session_id)
+    best = versions[best_i] if best_i is not None else None
+    stamps = [v.ts for v in versions if v.ts is not None]
+    rec = FileRecord(
+        path=log.display,
+        versions=versions,
+        disk=_disk(log.display, versions, best),
+        best=best,
+        last_touched=max(stamps) if stamps else None,
+        sessions=sessions,
+        removed_by=removed_by,
+        moved_to=moved_to,
+        binary=binary and best is None,
+    )
+    rec._unrm_evs = log.evs  # type: ignore[attr-defined]  # for re-materializing content
+    for v in versions:
+        object.__setattr__(v, "_unrm_rec", rec)
+    return rec
+
+
+def _known(d: Draft) -> tuple[tuple[int, int], ...]:
+    return ranges(d.state[1]) if d.state[0] == "P" else ()
+
+
+def _last_confirmed(versions: list[Version]) -> Version | None:
+    return next((v for v in reversed(versions) if v.confirmed), None)
+
+
+def _disk(path: str, versions: list[Version], best: Version | None) -> DiskStatus:
+    if not _on_disk(path):
+        return DiskStatus.MISSING
+    last = _last_confirmed(versions)
+    if best is None or last is not best or best.quality is not Quality.EXACT:
+        return DiskStatus.CHANGED
+    try:
+        if os.path.getsize(path) != best.size:  # size first; hash only when sizes are equal
+            return DiskStatus.CHANGED
+    except OSError:
+        return DiskStatus.CHANGED
+    return DiskStatus.MATCH if _read_disk(path) == best.content else DiskStatus.CHANGED
+
+
+def scan(claude_dir: Path, flt: Filter | None = None, progress: Progress | None = None) -> Index:
+    t0 = time.perf_counter()
+    claude_dir = Path(claude_dir)
+    flt = flt or Filter()
+    stats = ScanStats(claude_dir=claude_dir)
+    found = discover.transcripts(claude_dir)
+    stats.transcripts = len(found)
+    stats.sessions = len({sid for _, sid in found})
+    sc = Scanner(claude_dir, stats)
+    for i, (path, sid) in enumerate(found):
+        try:
+            sc.scan_file(path, sid)
+        except OSError:
+            stats.skipped["unreadable_transcript"] += 1
+        if progress is not None:
+            progress(i + 1, len(found))
+    per = sc.finish()
+    if flt.before is not None:
+        cut = flt.before
+        per = [[e for e in evs if e.ots is None or e.ots <= cut] for evs in per]
+    merged = heapq.merge(*per, key=lambda e: e.ots or _MIN)  # R6: line order within a file
+    logs = run(merged)
+    proj = canon(str(Path(flt.project).expanduser().absolute())) if flt.project else None
+    pk = group_key(proj) if proj else None
+    files: dict[str, FileRecord] = {}
+    for gk, log in logs.items():
+        if pk is not None and gk != pk and not under(gk, pk):
+            continue
+        rec = _record(log)
+        if flt.since is not None and (rec.last_touched is None or rec.last_touched < flt.since):
+            continue
+        files[rec.path] = rec
+    stats.seconds = time.perf_counter() - t0
+    return Index(files=files, stats=stats)
+
+
+def _drafts(rec: FileRecord) -> list[Draft]:
+    cached = getattr(rec, "_unrm_drafts", None)
+    if cached is None:
+        cached = replay_path(getattr(rec, "_unrm_evs", []))
+        rec._unrm_drafts = cached  # type: ignore[attr-defined]
+    return cached
+
+
+def content(rec: FileRecord, v: Version) -> bytes | None:
+    if v.content is not None:
+        return v.content
+    if v.quality not in (Quality.EXACT, Quality.PARTIAL):
+        return None
+    drafts = _drafts(rec)
+    for i, x in enumerate(rec.versions):
+        if x is v and i < len(drafts):
+            return _state_bytes(drafts[i].state)
+    return None
+
+
+def _bytes_of(v: Version) -> bytes | None:
+    if v.content is not None:
+        return v.content
+    rec = getattr(v, "_unrm_rec", None)
+    return content(rec, v) if rec is not None else None
+
+
+def version_at(rec: FileRecord, at: datetime | None = None) -> Version | None:
+    exact = partial = None
+    for v in rec.versions:
+        if at is not None and v.ts is not None and v.ts > at:
+            break
+        if not v.confirmed:
+            continue
+        if v.quality is Quality.EXACT:
+            exact = v
+        elif v.quality is Quality.PARTIAL:
+            partial = v
+    return exact or partial
+
+
+def unified_diff(a: Version | None, b: Version, context: int = 3) -> str:
+    def label(v: Version) -> str:
+        return f"{v.path} ({v.source.value}, {v.ts.isoformat() if v.ts else 'no time'})"
+
+    if b.quality not in (Quality.EXACT, Quality.PARTIAL):
+        return f"({b.quality.value}: no content to diff)\n"
+    new = _bytes_of(b)
+    old = b"" if a is None else _bytes_of(a)
+    if new is None or old is None:
+        return "(content not available)\n"
+    if b"\x00" in new or b"\x00" in old:
+        return "(binary content differs)\n" if new != old else ""
+    lines = difflib.unified_diff(
+        old.decode("utf-8", "replace").splitlines(keepends=True),
+        new.decode("utf-8", "replace").splitlines(keepends=True),
+        fromfile=label(a) if a else "/dev/null",
+        tofile=label(b),
+        n=context,
+    )
+    return "".join(x if x.endswith("\n") else x + "\n\\ No newline at end of file\n" for x in lines)
+
+
+def _diff_reason(want: bytes, got: bytes) -> str:
+    """Redacted mismatch reason: lengths, offset and line number only, never content."""
+    n = next(
+        (i for i, (x, y) in enumerate(zip(want, got, strict=False)) if x != y),
+        min(len(want), len(got)),
+    )
+    line = want[:n].count(b"\n") + 1
+    return f"length {len(want)} vs {len(got)} on disk; first diff at byte {n} (line {line})"
+
+
+def verify(index: Index) -> VerifyReport:
+    checked = exact = 0
+    skipped: Counter[str] = Counter()
+    items: list[VerifyItem] = []
+    per: dict[str, list[int]] = {}
+    for path, rec in sorted(index.files.items()):
+        if rec.disk is DiskStatus.MISSING:
+            skipped["missing on disk"] += 1
+            continue
+        last = _last_confirmed(rec.versions)
+        if rec.binary:
+            skipped["binary"] += 1
+            continue
+        if last is None or last.quality is not Quality.EXACT:
+            skipped[f"newest is {last.quality.value if last else 'unconfirmed'}"] += 1
+            continue
+        want = _bytes_of(last)
+        got = _read_disk(path)
+        if want is None or got is None:
+            skipped["unreadable or too large"] += 1
+            continue
+        checked += 1
+        ok = want == got
+        exact += ok
+        tally = per.setdefault(last.source.value, [0, 0])
+        tally[0] += ok
+        tally[1] += 1
+        items.append(VerifyItem(path, ok, None if ok else _diff_reason(want, got)))
+    by_source = {k: (v[0], v[1]) for k, v in per.items()}
+    return VerifyReport(checked, exact, skipped, items, by_source)
+
+
+def doctor(claude_dir: Path) -> DoctorReport:
+    claude_dir = Path(claude_dir)
+    warnings: list[str] = []
+    days: int | None = None
+    settings = claude_dir / "settings.json"
+    try:
+        with open(settings, "rb") as f:
+            raw = orjson.loads(f.read()).get("cleanupPeriodDays")
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            days = raw
+    except FileNotFoundError:
+        pass
+    except (OSError, orjson.JSONDecodeError, AttributeError):
+        warnings.append("settings.json could not be read")
+    projects = (claude_dir / "projects").is_dir()
+    history = (claude_dir / "file-history").is_dir()
+    if not projects:
+        warnings.append("no projects/ folder: nothing to scan")
+    idx = scan(claude_dir)
+    st = idx.stats
+    keep = days if days is not None else 30
+    if st.oldest is not None:
+        age = (datetime.now(timezone.utc) - st.oldest).days
+        if age >= keep - 3:
+            warnings.append(
+                f"oldest log is {age} days old; Claude Code prunes logs after ~{keep} days"
+                + ("" if days is not None else " (unset - default 30 per docs; unverified)")
+            )
+    if st.garbled:
+        warnings.append(f"{st.garbled} transcript lines could not be decoded")
+    if st.unknown_shapes:
+        warnings.append(f"{sum(st.unknown_shapes.values())} records with unknown shapes")
+    missing = st.skipped.get("missing_backup", 0)
+    if missing:
+        warnings.append(f"{missing} file-history backups referenced but missing")
+    return DoctorReport(
+        claude_dir=claude_dir,
+        projects_dir_exists=projects,
+        file_history_exists=history,
+        sessions=st.sessions,
+        transcripts=st.transcripts,
+        oldest=st.oldest,
+        newest=st.newest,
+        cc_versions=st.cc_versions,
+        cleanup_period_days=days,
+        cleanup_is_default=days is None,
+        file_history_missing_backups=missing,
+        warnings=warnings,
+    )
