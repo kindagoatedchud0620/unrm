@@ -1,6 +1,6 @@
 # unrm design (v1)
 
-Status: draft for Gate 1. Inputs: `docs/research/log-format.md` (format-scout), `docs/research/teardown.md` (rival-teardown). Frozen code contracts: `src/unrm/engine/api.py`, `src/unrm/cli/safety.py`.
+Status: approved at Gate 1 (2026-12-10); revised after Phase 4 reviews. **§10 is authoritative where it differs from §1–9**; superseded sentences are struck through below. Inputs: `docs/research/log-format.md` (format-scout), `docs/research/teardown.md` (rival-teardown). Frozen code contracts: `src/unrm/engine/api.py`, `src/unrm/cli/safety.py`.
 
 ## 1. Architecture
 
@@ -69,7 +69,7 @@ Modules: `engine/discover.py`, `engine/records.py` (decode + normalize shapes), 
 Read fallback without `toolUseResult`: strip line-number prefixes with `^\s*\d+(\t|→)` from **every** line (both formats, padded or not). Strip trailing `<system-reminder>…</system-reminder>` blocks. If any line fails the prefix pattern, the read becomes RANGE-unknown, never FULL.
 
 ### 2.2 Ordering
-Sort by `ts`. Records without a time (file-history-snapshot) take `snapshot.timestamp`, and deltas use their own `timestamp`. Anything still timeless inherits the previous timed record in the same transcript. Ties break on `(transcript index, line, block index)`. Clock skew across sessions is accepted: within one session, file order wins over timestamps when they disagree by less than 2 s.
+Sort by `ts`. Records without a time (file-history-snapshot) take `snapshot.timestamp`, and deltas use their own `timestamp`. Anything still timeless inherits the previous timed record in the same transcript. Ties break on `(transcript index, line, block index)`. ~~Clock skew across sessions is accepted: within one session, file order wins over timestamps when they disagree by less than 2 s.~~ (superseded by R6)
 
 ### 2.3 Replay (per path)
 The state machine has `state ∈ {ABSENT, EXACT(bytes), PARTIAL(lines map), UNKNOWN}`, starting at `UNKNOWN`. A Version is emitted after every event.
@@ -126,7 +126,7 @@ Exit codes: 0 ok, 1 nothing matched or nothing written (including exists-only pl
 1. Default root is `./unrm-restored/<YYYYmmdd-HHMMSS>/`, created fresh (it fails if it exists). Target = `root / <canonical path without anchor>`. A Windows `C:/x` maps to `root/C/x`.
 2. `safe_target`: reject NUL, empty, or a component of `..` after lexical normalization. Then compute the target and require `commonpath([realpath(root), realpath(parent_of_target_existing_prefix)]) == realpath(root)`. Every directory component we create is created with `mkdir` (not `makedirs` over symlinks). If any existing component inside the root is a symlink, refuse.
 3. Files are written with `os.open(O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW)` and the bytes are fsynced. A file is never opened for truncation unless the OVERWRITE path has been confirmed.
-4. `--in-place`: the target is the original path. CREATE only if `not lexists(target)`, else SKIP_EXISTS. The allowed root is `--project` if given, else `$HOME`; anything outside is SKIP_UNSAFE unless `--in-place-root DIR` widens it.
+4. `--in-place`: the target is the original path. CREATE only if `not lexists(target)`, else SKIP_EXISTS. ~~The allowed root is `--project` if given, else `$HOME`; anything outside is SKIP_UNSAFE unless `--in-place-root DIR` widens it.~~ `--in-place` requires `--project`; only targets under it are allowed (R9).
 5. OVERWRITE (in a restore folder or `--in-place`) needs `--force` **and** an interactive y/N per file (or one "all"). If stdin isn't a TTY, `--force` alone refuses (exit 3). Before an overwrite, the old file is hard-linked to `<name>.unrm-bak-<ts>` and then atomically replaced, keeping its mode (no data loss). This is the one documented way `--in-place` touches an existing file (RT-14, accepted).
 6. PARTIAL versions are always written with a `.unrm-partial` suffix, with unknown ranges replaced by a marker line `⟪unrm: lines A–B unknown⟫`. They are never written in place (SKIP_PARTIAL_IN_PLACE).
 7. `--dry-run` prints the full plan, writes nothing, and doesn't create the root.
@@ -146,7 +146,7 @@ Textual app: a left pane with fuzzy search (path substring + subsequence scoring
 
 ## 7. Speed plan
 Baseline (format-scout, 724 MB / 450 files / 102k lines, warm): read-all 0.21 s, orjson-decode-all 0.90 s. claude-file-recovery `list-files`: 2.93 s.
-**Target: `unrm list` (full scan + replay + disk stat) ≤ 1.5 s warm on this machine.** Measured with `unrm doctor -v` timing and a `scripts/bench.py` run 5×, median reported.
+**Target: `unrm list` (full scan + replay + disk stat) ~~≤ 1.5 s~~ ≤ 2.0 s warm on this machine** (§10). Measured with `unrm doctor -v` timing and a `scripts/bench.py` run 5×, median reported.
 Levers, in order: the prefilter (skips blobs, ~70% of lines undecoded), lazy disk reads, no regex on hot lines. If needed, a process pool per transcript. A persistent cache is a non-goal for v1.
 
 ## 8. Risks
@@ -159,7 +159,7 @@ Levers, in order: the prefilter (skips blobs, ~70% of lines undecoded), lazy dis
 
 ## 9. Open questions
 1. `cleanupPeriodDays` default = 30? The local evidence fits (oldest session ≈ 31 days) but we can't prove it offline. Should doctor say "unset (Claude Code default, documented as 30)"? Needs a doc check.
-2. Should the in-place default root be `$HOME`, or require `--project`?
+2. ~~Should the in-place default root be `$HOME`, or require `--project`?~~ Resolved: require `--project` (R9).
 3. Do file-history blobs match the transcript bytes exactly? The verifier will measure this in Phase 4.
 4. MultiEdit / NotebookEdit / PDF shapes don't occur in these logs. Their fixtures come from public schema knowledge and are marked "unverified on real logs".
 5. Should `edited_text_file` attachments (outside changes) degrade state to UNKNOWN? Proposed: yes, unless the snippet proves otherwise.
