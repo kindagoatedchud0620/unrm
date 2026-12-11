@@ -163,3 +163,39 @@ Levers, in order: the prefilter (skips blobs, ~70% of lines undecoded), lazy dis
 3. Do file-history blobs match the transcript bytes exactly? The verifier will measure this in Phase 4.
 4. MultiEdit / NotebookEdit / PDF shapes don't occur in these logs. Their fixtures come from public schema knowledge and are marked "unverified on real logs".
 5. Should `edited_text_file` attachments (outside changes) degrade state to UNKNOWN? Proposed: yes, unless the snippet proves otherwise.
+
+## 10. Revisions after Plan-critic review (binding: these override §1–9 where they conflict)
+
+**Correctness (worst failure = a wrong "exact")**
+- R1 Bash errors: the error rule applies to Write/Edit/MultiEdit/Read/NotebookEdit only. Parsed Bash events still apply when `is_error`/`interrupted` (in `rm x && grep y`, the rm ran). A heredoc FULL under an error/interrupt becomes UNKNOWN. `run_in_background` events carry the warning "applied asynchronously".
+- R2 Disagreement is never just a warning. If HUNKS conflict with a PATCH result → UNKNOWN. A file-history blob is disk truth at `backupTime`: it **replaces** the transcript state (warning "changed outside Claude" if it differed). If `userModified: true` → apply `structuredPatch`, not the input strings. Prefer `toolUseResult.oldString/newString` over the input.
+- R3 A tool_use with no tool_result → `Version.confirmed=False`. `best`/`version_at` skip unconfirmed versions. Old subagent results with text but no `toolUseResult` count as confirmed when the text isn't an error.
+- R4 Known outside writers produce UNTRACKED events (state UNKNOWN): an `edited_text_file` attachment, `staleReadFileStateHint`, a tracked path appearing as a literal token in an inline script, or any Bash command that is not a known read-only command (`cat head tail less grep rg ls wc file stat diff git diff/log/show/status sed -n awk(no -i) find(no -delete/-exec)`). `best` still falls back to the last true EXACT. (Resolves open question 5: yes.)
+- R5 Read is FULL only if `toolUseResult.type == "text"`, `startLine == 1`, `numLines == totalLines`, and not `truncatedByTokenCap`. The fallback without `toolUseResult` is FULL only if there is no offset/limit, it has < 2000 lines, and every line matches the prefix pattern. `verify` reports the match % **per Source** (`VerifyReport.by_source`). At equal timestamps a Write/originalFile beats a Read.
+- R6 Ordering: within a transcript, line order. Across transcripts, a k-way merge by ts. An event is timed at its **tool_result** line, so parallel tool_uses take effect in result order. The "2 s skew" rule is dropped.
+- R7 Bash targets: `mv a dir` → `dir/a` only if `dir` ends with `/`, there are several sources, `-t` is used, or `dir` is a known directory prefix of tracked paths. Otherwise the destination is UNKNOWN. Globs match per component (`PurePath.match` semantics), never with `*` crossing `/`.
+- R8 Rewind/branch barrier (stretch for v1): if a session's `parentUuid` chain forks, files touched only on the abandoned branch get an UNKNOWN barrier at the fork's time.
+
+**Safety**
+- R9 Every mode refuses any target at or under the resolved `claude_dir` (`SKIP_CLAUDE_DIR`). `--in-place` **requires `--project`**, and only targets under it are allowed. `--in-place-root` is dropped. (Resolves open question 2.)
+- R10 Writes: on POSIX, a dir_fd walk from `os.open(root, O_DIRECTORY)`: per component, `mkdir(name, dir_fd=)` then `open(name, O_DIRECTORY|O_NOFOLLOW, dir_fd=)`, and finally `O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW` with `dir_fd`. On Windows (no O_NOFOLLOW/dir_fd): `lstat` each component, refuse reparse points/symlinks, then `O_EXCL`.
+- R11 Unsafe components: Windows reserved names (`CON PRN AUX NUL COM1-9 LPT1-9`, with any extension), `: < > " | ? *`, control chars, trailing dot/space → escaped as `%XX` in the mirrored name (the original path is reported). UNC → `root/UNC/host/share/...`. Components longer than 255 bytes → SKIP_UNSAFE at plan time.
+- R12 Collisions: `plan_restore` groups targets by NFC + casefold (on darwin/win32) and detects file-vs-dir clashes. Later duplicates get `.unrm-dupN`. Engine path keys are grouped the same way, and the display shows the newest spelling.
+- R13 Overwrite: `os.link(target, bak)` (fails if bak exists, so no silent bak replacement), then write a temp file in the same dir + `os.replace`, keeping the mode. `apply_plan` returns every item with `.error` on failure and continues with the rest.
+
+**API (already applied to the stubs)**
+- `scan(..., progress)` takes a callback; it may raise to cancel. `api.content(rec, v)` materializes bytes. `Version.content` may be None to bound memory; `Version.size/sha256/confirmed` are added. `ScanStats.skipped` counter. `DiskStatus.MATCH = "match"`. `plan_restore(..., claude_dir=, project=)`.
+
+**Speed**
+- Target is **≤ 2.0 s warm** for `unrm list` on this machine (tightened after the first bench). Prefilter also skips image-Read result lines without decoding: mark binary by `tool_use_id` via a cheap byte search (`"type":"image"` + `"tool_use_id":"…"`). Disk status is lazy: size first, hash only when the sizes are equal. No process pool.
+
+**Cut from v1**
+- NotebookEdit → recorded as source NOTEBOOK_EDIT with state UNKNOWN (0 real uses; shape unverified).
+- PATCH on PARTIAL → UNKNOWN. PARTIAL comes only from the union of ranged Reads.
+- Explicit verbs kept: rm, mv/git mv, cp, sed -i, `>`/`>>`/tee, quoted heredoc, git checkout --/git restore. Everything else goes through the R4 catch-all.
+- The realpath symlink alias table is dropped (the `/private` aliases are kept). Fuzzy matching is substring + glob only.
+
+**Still open**
+1. `cleanupPeriodDays` default: verify against the Claude Code docs during Phase 5 (one doc lookup). Until then doctor says "unset — Claude Code default (30 days per docs; unverified)".
+2. Read trailing-newline fidelity and file-history blob fidelity: measured by `verify` per source in Phase 4.
+3. MultiEdit/NotebookEdit/PDF shapes: fixtures are marked "unverified on real logs".

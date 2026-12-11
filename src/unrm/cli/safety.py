@@ -22,6 +22,7 @@ class Action(str, Enum):
     SKIP_UNSAFE = "skip: unsafe path"
     SKIP_NO_CONTENT = "skip: nothing rebuildable"
     SKIP_PARTIAL_IN_PLACE = "skip: partial rebuild not written in place"
+    SKIP_CLAUDE_DIR = "skip: target inside claude dir"
 
 
 @dataclass(frozen=True)
@@ -31,6 +32,7 @@ class PlannedWrite:
     action: Action
     partial: bool  # True -> target name gets ".unrm-partial" suffix
     reason: str | None = None
+    error: str | None = None  # set by apply_plan if the write failed
 
 
 @dataclass
@@ -43,18 +45,27 @@ class RestorePlan:
 def plan_restore(
     versions: list[Version],
     *,
+    claude_dir: Path,
     to: Path | None = None,
     in_place: bool = False,
-    in_place_root: Path | None = None,
+    project: Path | None = None,  # required when in_place=True
     force: bool = False,
     now: str | None = None,
 ) -> RestorePlan:
-    """Pure: decide every target and action. Touches the filesystem only to stat()."""
+    """Pure: decide every target and action. Touches the filesystem only to stat().
+
+    Refuses any target at/under claude_dir in every mode. Resolves target collisions
+    (case/NFC/file-vs-dir) with a ".unrm-dupN" suffix.
+    """
     raise NotImplementedError
 
 
 def apply_plan(plan: RestorePlan, *, confirm: Callable[[PlannedWrite], bool]) -> list[PlannedWrite]:
-    """Write files (O_CREAT|O_EXCL, no symlink following). Returns what was actually written."""
+    """Write files via a dir_fd walk (O_EXCL, O_NOFOLLOW where available).
+
+    Returns every item, with .error set on failures. Overwrites keep a hard-linked
+    "<name>.unrm-bak-<ts>" first and replace atomically, preserving the file mode.
+    """
     raise NotImplementedError
 
 

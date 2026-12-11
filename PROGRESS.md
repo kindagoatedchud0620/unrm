@@ -1,13 +1,15 @@
 # unrm progress
 
-**Phase:** 1 — Recon
+**Phase:** 2 — Design (critic review running) · fixture-smith started early
 
 ## Done
-- Phase 0: git init, uv skeleton, MIT LICENSE, CLAUDE.md, 10 agents in .claude/agents/, name check (unrm free on PyPI + Homebrew; only GitHub clash is flaming-toast/unrm, 10★, ext4 undelete — not a real conflict).
+- Phase 0: skeleton, CLAUDE.md, 10 agents, name check (unrm free on PyPI/Homebrew).
+- Phase 1: docs/research/log-format.md, docs/research/teardown.md.
+- Phase 2 draft: docs/design.md, src/unrm/engine/api.py, src/unrm/cli/safety.py.
 
 ## Next
-- format-scout + rival-teardown in parallel → docs/research/
-- Phase 2 design → GATE 1
+- Fold Plan-critic findings into design → GATE 1 (wait for user OK).
+- Phase 3: engine-builder, then cli-builder + tui-builder in parallel.
 
 ## Blockers
-- none
+- Waiting on Gate 1 approval before building engine/CLI/TUI.

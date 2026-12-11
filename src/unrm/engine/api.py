@@ -7,6 +7,7 @@ Implementations live in sibling modules; the functions below delegate to them.
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -41,7 +42,7 @@ class Quality(str, Enum):
 
 
 class DiskStatus(str, Enum):
-    MATCH = "exists"  # on disk and byte-equal to the newest known exact version
+    MATCH = "match"  # on disk and byte-equal to the newest known exact version
     CHANGED = "changed"  # on disk, differs from the newest known version (or newest is unknown)
     MISSING = "missing"  # not on disk now
 
@@ -68,7 +69,10 @@ class Version:
     ts: datetime | None  # aware UTC; None when the record carries no time
     source: Source
     quality: Quality
-    content: bytes | None  # full bytes when EXACT; known-lines rendering when PARTIAL
+    content: bytes | None  # may be None even when EXACT (memory budget): use api.content()
+    size: int | None = None  # byte length of the state, when known
+    sha256: str | None = None  # hex digest of the state, when known
+    confirmed: bool = True  # False: tool_use with no result (may never have run); never "best"
     known_lines: tuple[tuple[int, int], ...] = ()  # 1-based inclusive ranges, PARTIAL only
     origin: Origin | None = None  # None for file-history backups without a matching record
     command: str | None = None  # Bash command text, for BASH_* sources
@@ -81,7 +85,7 @@ class FileRecord:
     path: str
     versions: list[Version]  # chronological
     disk: DiskStatus
-    best: Version | None  # newest EXACT, else newest PARTIAL, else None
+    best: Version | None  # newest confirmed EXACT, else newest PARTIAL, else None
     last_touched: datetime | None
     sessions: list[str]
     removed_by: Version | None = None  # last BASH_RM / BASH_MV that removed it, if logged
@@ -98,6 +102,7 @@ class ScanStats:
     parsed: int = 0  # lines that passed the prefilter and were JSON-decoded
     garbled: int = 0  # lines that failed to decode
     duplicates: int = 0  # records dropped by uuid / tool_use_id dedupe
+    skipped: Counter[str] = field(default_factory=Counter)  # bash_unparsed, unconfirmed...
     unknown_shapes: Counter[str] = field(default_factory=Counter)  # shown with -v
     cc_versions: Counter[str] = field(default_factory=Counter)
     oldest: datetime | None = None
@@ -131,6 +136,7 @@ class VerifyReport:
     exact: int
     skipped: Counter[str]  # reason -> count (not exact-sourced, changed by Bash, binary...)
     items: list[VerifyItem]
+    by_source: dict[str, tuple[int, int]] = field(default_factory=dict)  # src: (exact, checked)
 
     @property
     def percent(self) -> float:
@@ -156,11 +162,21 @@ class DoctorReport:
 # --- functions ---------------------------------------------------------------
 
 
-def scan(claude_dir: Path, flt: Filter | None = None) -> Index:
+Progress = Callable[[int, int], None]  # (transcripts_done, transcripts_total); raise to cancel
+
+
+def scan(claude_dir: Path, flt: Filter | None = None, progress: Progress | None = None) -> Index:
     """Stream every transcript under claude_dir read-only and build the per-file timelines."""
     from unrm.engine import core
 
-    return core.scan(claude_dir, flt)
+    return core.scan(claude_dir, flt, progress)
+
+
+def content(rec: FileRecord, v: Version) -> bytes | None:
+    """Bytes of version v (materialized on demand if not held in memory)."""
+    from unrm.engine import core
+
+    return core.content(rec, v)
 
 
 def version_at(rec: FileRecord, at: datetime | None = None) -> Version | None:
