@@ -3,16 +3,28 @@
 Rules (CLAUDE.md §4-5): never destroy data; default output is a fresh ./unrm-restored/<ts>/;
 --in-place only creates missing files; overwrite needs force + interactive confirm;
 every log path is untrusted and must land inside the chosen root.
+
+Callers must hand plan_restore versions whose bytes are loaded (see with_content):
+Version.content may be None to bound engine memory, and the planner never reads logs.
 """
 
 from __future__ import annotations
 
+import contextlib
+import os
+import re
+import secrets
+import stat
+import sys
+import unicodedata
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import datetime
 from enum import Enum
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
-from unrm.engine.api import Version
+from unrm.engine import api
+from unrm.engine.api import FileRecord, Quality, Version
 
 
 class Action(str, Enum):
@@ -40,6 +52,162 @@ class RestorePlan:
     root: Path
     in_place: bool
     items: list[PlannedWrite]
+    fresh: bool = False  # apply_plan must create root itself and fail if it exists
+    claude_dir: Path | None = None  # re-checked by apply_plan
+
+
+WRITES = (Action.CREATE, Action.OVERWRITE)
+PARTIAL_SUFFIX = ".unrm-partial"
+MAX_NAME_BYTES = 255
+
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_O_BINARY = getattr(os, "O_BINARY", 0)
+# POSIX: walk with dir_fd + O_NOFOLLOW. Elsewhere (Windows): lstat each component.
+_HAS_DIR_FD = bool(_O_NOFOLLOW and _O_DIRECTORY) and os.open in os.supports_dir_fd
+_FOLD_CASE = sys.platform in ("darwin", "win32")
+
+_BAD_CHARS = set(':<>"|?*\\')
+_RESERVED = re.compile(r"^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9]|LPT[1-9])(\..*)?$", re.I)
+_DRIVE = re.compile(r"^[A-Za-z]:")
+
+
+# --- path mapping ------------------------------------------------------------
+
+
+def _pct(ch: str) -> str:
+    return "".join(f"%{b:02X}" for b in ch.encode("utf-8"))
+
+
+def _escape(name: str) -> str:
+    """Make one path component portable: %XX for Windows-hostile names and characters."""
+    out = "".join(_pct(c) if c in _BAD_CHARS or ord(c) < 32 or ord(c) == 127 else c for c in name)
+    stripped = out.rstrip(". ")
+    if stripped != out:
+        out = stripped + "".join(_pct(c) for c in out[len(stripped) :])
+    if _RESERVED.match(out):
+        out = _pct(out[0]) + out[1:]
+    return out
+
+
+def _components(original: str) -> list[str] | None:
+    """Split an untrusted path into raw components (anchor mapped to C / UNC/host/share)."""
+    s = original
+    if s.startswith(("\\\\?\\", "//?/")):
+        s = s[4:]
+        if s[:4].upper() in ("UNC\\", "UNC/"):
+            s = "\\\\" + s[4:]
+    head: list[str] = []
+    if _DRIVE.match(s) or s.startswith("\\\\"):
+        drive = PureWindowsPath(s).drive
+        if drive.startswith("\\\\"):
+            head = ["UNC", *drive.lstrip("\\").split("\\", 1)]
+        elif drive:
+            head = [drive[0].upper()]
+        rest = re.split(r"[\\/]", s[len(drive) :])
+    else:
+        rest = s.split("/")
+    parts = head + [c for c in rest if c not in ("", ".")]
+    # strict: any ".." (even one that would normalize away) is refused
+    if not parts or any(c in ("", "..") for c in parts):
+        return None
+    return parts
+
+
+def _inside(path: str, root: str) -> bool:
+    """True if path is strictly below root (both already absolute/real)."""
+    try:
+        return path != root and os.path.commonpath([path, root]) == root
+    except ValueError:  # different drives
+        return False
+
+
+def _at_or_under(path: Path, top: Path) -> bool:
+    for p, t in (
+        (os.path.abspath(path), os.path.abspath(top)),
+        (os.path.realpath(path), os.path.realpath(top)),
+    ):
+        if p == t or _inside(p, t):
+            return True
+    return False
+
+
+def _is_link(st: os.stat_result) -> bool:
+    attrs = getattr(st, "st_file_attributes", 0)
+    reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    return stat.S_ISLNK(st.st_mode) or bool(attrs & reparse)
+
+
+def safe_target(root: Path, original_path: str) -> Path | None:
+    """Map an untrusted log path to a path inside root, or None if it can't be made safe."""
+    if not original_path or "\x00" in original_path:
+        return None
+    try:
+        original_path.encode("utf-8")
+    except UnicodeEncodeError:  # lone surrogates
+        return None
+    parts = _components(original_path)
+    if parts is None:
+        return None
+    names = [_escape(c) for c in parts]
+    if any(len(n.encode("utf-8")) > MAX_NAME_BYTES for n in names):
+        return None
+    root_abs = os.path.abspath(root)
+    target = os.path.join(root_abs, *names)
+    if not _inside(os.path.realpath(target), os.path.realpath(root_abs)):
+        return None
+    # refuse if any existing component below root is a symlink / reparse point / non-dir
+    cur = root_abs
+    for i, n in enumerate(names):
+        cur = os.path.join(cur, n)
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            break
+        except OSError:
+            return None
+        if _is_link(st) or (i < len(names) - 1 and not stat.S_ISDIR(st.st_mode)):
+            return None
+    return Path(target)
+
+
+def _in_place_target(project: Path, original: str) -> Path | None:
+    """The original path itself, if it is a plain path strictly under project."""
+    if not original or "\x00" in original or not os.path.isabs(original):
+        return None
+    if os.name != "nt" and (_DRIVE.match(original) or original.startswith("\\\\")):
+        return None  # a Windows path in POSIX logs can't be in place
+    norm = os.path.normpath(original)
+    proj = os.path.abspath(project)
+    for base in dict.fromkeys((proj, os.path.realpath(project))):
+        if not _inside(norm, base):
+            continue
+        rel = os.path.relpath(norm, base)
+        t = safe_target(Path(proj), rel.replace(os.sep, "/"))
+        if t is not None and str(t) == os.path.join(proj, rel):  # no escaping needed
+            return t
+    return None
+
+
+# --- planning ----------------------------------------------------------------
+
+
+def with_content(rec: FileRecord, v: Version) -> Version:
+    """v with bytes loaded via api.content() when the engine held them back."""
+    if v.content is not None:
+        return v
+    data = api.content(rec, v)
+    return v if data is None else replace(v, content=data)
+
+
+def _key(p: Path) -> str:
+    k = unicodedata.normalize("NFC", str(p))
+    return k.casefold() if _FOLD_CASE else k
+
+
+def _name_ok(p: Path) -> bool:
+    return len(p.name.encode("utf-8")) <= MAX_NAME_BYTES
 
 
 def plan_restore(
@@ -56,8 +224,215 @@ def plan_restore(
 
     Refuses any target at/under claude_dir in every mode. Resolves target collisions
     (case/NFC/file-vs-dir) with a ".unrm-dupN" suffix.
+    Raises ValueError (in_place without project, or with to) and FileExistsError (fresh
+    default root already exists).
     """
-    raise NotImplementedError
+    now = now or datetime.now().strftime("%Y%m%d-%H%M%S")
+    fresh = False
+    if in_place:
+        if project is None:
+            raise ValueError("--in-place requires --project")
+        if to is not None:
+            raise ValueError("--in-place and --to can't be combined")
+        root = Path(os.path.abspath(project))
+    elif to is not None:
+        root = Path(os.path.abspath(to))
+    else:
+        root = Path(os.path.abspath("unrm-restored")) / now
+        fresh = True
+        if os.path.lexists(root):
+            raise FileExistsError(f"output folder already exists: {root}")
+
+    items: list[PlannedWrite | None] = []
+    pending: list[tuple[int, Version, Path, bool]] = []  # survivors of the per-item checks
+    root_in_claude = _at_or_under(root, claude_dir)
+    for v in versions:
+        partial = v.quality == Quality.PARTIAL
+
+        def skip(
+            action: Action, reason: str, target: Path = root, v: Version = v, p: bool = partial
+        ) -> None:
+            items.append(PlannedWrite(v, target, action, p, reason))
+
+        if root_in_claude:
+            skip(Action.SKIP_CLAUDE_DIR, "output folder is inside the claude dir")
+            continue
+        t = _in_place_target(root, v.path) if in_place else safe_target(root, v.path)
+        if t is None:
+            where = "outside --project or " if in_place else ""
+            skip(Action.SKIP_UNSAFE, f"path is {where}not safe to write")
+            continue
+        if _at_or_under(t, claude_dir):
+            skip(Action.SKIP_CLAUDE_DIR, "target is inside the claude dir", t)
+            continue
+        if v.quality not in (Quality.EXACT, Quality.PARTIAL) or v.content is None:
+            skip(Action.SKIP_NO_CONTENT, f"no bytes for a {v.quality.value} version", t)
+            continue
+        if partial and in_place:
+            skip(Action.SKIP_PARTIAL_IN_PLACE, "partial rebuilds only go to a restore folder", t)
+            continue
+        if partial:
+            t = t.with_name(t.name + PARTIAL_SUFFIX)
+        if not _name_ok(t):
+            skip(Action.SKIP_UNSAFE, "file name too long", t)
+            continue
+        pending.append((len(items), v, t, partial))
+        items.append(None)
+
+    # collisions: directories win; later files with a clashing key get .unrm-dupN
+    dir_keys = set()
+    for _, _, t, _ in pending:
+        for anc in t.parents:
+            if anc == root or not _inside(str(anc), str(root)):
+                break
+            dir_keys.add(_key(anc))
+    used: set[str] = set()
+    for idx, v, t, partial in pending:
+        target, n = t, 0
+        while _key(target) in used or _key(target) in dir_keys or (n and os.path.lexists(target)):
+            n += 1
+            target = t.with_name(f"{t.name}.unrm-dup{n}")
+        if n and (in_place or not _name_ok(target)):
+            # shortcut: in place we never invent new names next to user files; skip instead
+            items[idx] = PlannedWrite(v, t, Action.SKIP_UNSAFE, partial, "name collision")
+            continue
+        used.add(_key(target))
+        reason = f"name collision; renamed with .unrm-dup{n}" if n else None
+        if not os.path.lexists(target):
+            items[idx] = PlannedWrite(v, target, Action.CREATE, partial, reason)
+            continue
+        st = os.lstat(target)
+        if not stat.S_ISREG(st.st_mode) or _is_link(st):
+            items[idx] = PlannedWrite(
+                v, target, Action.SKIP_EXISTS, partial, "exists and is not a regular file"
+            )
+        elif force:
+            items[idx] = PlannedWrite(v, target, Action.OVERWRITE, partial, reason)
+        else:
+            items[idx] = PlannedWrite(
+                v, target, Action.SKIP_EXISTS, partial, "exists; --force to overwrite"
+            )
+    final = [i for i in items if i is not None]
+    return RestorePlan(root, in_place, final, fresh=fresh, claude_dir=claude_dir)
+
+
+# --- rendering ---------------------------------------------------------------
+
+
+def render_partial(v: Version) -> bytes:
+    """Known lines in place, each unknown gap replaced by one marker line.
+
+    Assumes PARTIAL content holds the known lines only, concatenated in known_lines order.
+    """
+    data = v.content or b""
+    lines = data.splitlines(keepends=True)
+    ranges = sorted(v.known_lines)
+    if not ranges or sum(b - a + 1 for a, b in ranges) != len(lines):
+        return "⟪unrm: partial rebuild; line positions unknown⟫\n".encode() + data
+    out: list[bytes] = []
+    nxt, pos = 1, 0
+    for a, b in ranges:
+        if a > nxt:
+            out.append(f"⟪unrm: lines {nxt}–{a - 1} unknown⟫\n".encode())
+        n = b - a + 1
+        chunk = lines[pos : pos + n]
+        if chunk and not chunk[-1].endswith((b"\n", b"\r")):
+            chunk[-1] += b"\n"  # keep the marker on its own line
+        out.extend(chunk)
+        pos += n
+        nxt = b + 1
+    return b"".join(out)
+
+
+# --- writing -----------------------------------------------------------------
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view) :]
+    os.fsync(fd)
+
+
+def _walk_dir_fd(root: Path, names: tuple[str, ...]) -> int:
+    """Open (creating as needed) root/names... without following any symlink below root."""
+    fd = os.open(root, os.O_RDONLY | _O_DIRECTORY | _O_CLOEXEC)
+    try:
+        for name in names:
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(name, 0o777, dir_fd=fd)
+            nfd = os.open(name, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _walk_lstat(root: Path, names: tuple[str, ...]) -> str:
+    cur = str(root)
+    for name in names:
+        cur = os.path.join(cur, name)
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(cur)
+        st = os.lstat(cur)
+        if _is_link(st) or not stat.S_ISDIR(st.st_mode):
+            raise OSError(f"refusing to follow non-directory {name!r}")
+    return cur
+
+
+def _write_new(parent: int | str, name: str, data: bytes) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC | _O_BINARY
+    if isinstance(parent, int):
+        fd = os.open(name, flags, 0o666, dir_fd=parent)
+    else:
+        fd = os.open(os.path.join(parent, name), flags, 0o666)
+    try:
+        _write_all(fd, data)
+    finally:
+        os.close(fd)
+
+
+def _overwrite(parent: int | str, name: str, data: bytes, ts: str) -> None:
+    """Hard-link backup, then temp file + atomic replace keeping the mode."""
+    dfd = parent if isinstance(parent, int) else None
+
+    def at(n: str) -> str:
+        return n if dfd is not None else os.path.join(str(parent), n)
+
+    st = os.stat(at(name), dir_fd=dfd, follow_symlinks=False)
+    if not stat.S_ISREG(st.st_mode) or _is_link(st):
+        raise OSError(f"refusing to overwrite non-regular file {name!r}")
+    # fails if the backup name exists: no silent backup replacement
+    os.link(at(name), at(f"{name}.unrm-bak-{ts}"), src_dir_fd=dfd, dst_dir_fd=dfd)
+    tmp = f".unrm-tmp-{secrets.token_hex(6)}"
+    _write_new(parent, tmp, data)
+    try:
+        os.chmod(at(tmp), stat.S_IMODE(st.st_mode), dir_fd=dfd)
+        os.replace(at(tmp), at(name), src_dir_fd=dfd, dst_dir_fd=dfd)
+    except BaseException:
+        os.unlink(at(tmp), dir_fd=dfd)
+        raise
+
+
+def _write_one(root: Path, item: PlannedWrite, data: bytes, ts: str) -> None:
+    *dirs, name = item.target.relative_to(root).parts
+    if _HAS_DIR_FD:
+        fd = _walk_dir_fd(root, tuple(dirs))
+        try:
+            if item.action == Action.OVERWRITE:
+                _overwrite(fd, name, data, ts)
+            else:
+                _write_new(fd, name, data)
+        finally:
+            os.close(fd)
+    else:
+        parent = _walk_lstat(root, tuple(dirs))
+        if item.action == Action.OVERWRITE:
+            _overwrite(parent, name, data, ts)
+        else:
+            _write_new(parent, name, data)
 
 
 def apply_plan(plan: RestorePlan, *, confirm: Callable[[PlannedWrite], bool]) -> list[PlannedWrite]:
@@ -66,9 +441,46 @@ def apply_plan(plan: RestorePlan, *, confirm: Callable[[PlannedWrite], bool]) ->
     Returns every item, with .error set on failures. Overwrites keep a hard-linked
     "<name>.unrm-bak-<ts>" first and replace atomically, preserving the file mode.
     """
-    raise NotImplementedError
-
-
-def safe_target(root: Path, original_path: str) -> Path | None:
-    """Map an untrusted log path to a path inside root, or None if it can't be made safe."""
-    raise NotImplementedError
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    root = plan.root
+    out: list[PlannedWrite] = []
+    root_error: str | None = None
+    if any(i.action in WRITES for i in plan.items):
+        try:
+            if plan.fresh:
+                os.makedirs(root.parent, exist_ok=True)
+                os.mkdir(root)  # fails if it exists
+            elif not plan.in_place:
+                os.makedirs(root, exist_ok=True)
+            elif not os.path.isdir(root):
+                raise FileNotFoundError(f"--project folder not found: {root}")
+        except OSError as e:
+            root_error = f"output folder: {e.strerror or e}"
+    for item in plan.items:
+        if item.action not in WRITES:
+            out.append(item)
+            continue
+        if root_error:
+            out.append(replace(item, error=root_error))
+            continue
+        if not _inside(os.path.abspath(item.target), os.path.abspath(root)) or (
+            plan.claude_dir is not None and _at_or_under(item.target, plan.claude_dir)
+        ):
+            out.append(replace(item, action=Action.SKIP_UNSAFE, reason="target left the root"))
+            continue
+        if item.action == Action.OVERWRITE and not confirm(item):
+            out.append(replace(item, action=Action.SKIP_EXISTS, reason="overwrite declined"))
+            continue
+        data = item.version.content
+        if data is None:
+            out.append(replace(item, action=Action.SKIP_NO_CONTENT, reason="no bytes"))
+            continue
+        if item.partial:
+            data = render_partial(item.version)
+        try:
+            _write_one(root, item, data, ts)
+        except OSError as e:
+            out.append(replace(item, error=f"{type(e).__name__}: {e.strerror or e}"))
+        else:
+            out.append(item)
+    return out

@@ -1,0 +1,299 @@
+from __future__ import annotations
+
+import os
+import stat
+import sys
+from pathlib import Path
+
+import pytest
+from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
+
+from unrm.cli import safety
+from unrm.cli.safety import Action, apply_plan, plan_restore, render_partial, safe_target
+from unrm.engine.api import Quality, Source
+
+from .fakes import ver
+
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks/modes")
+yes = lambda item: True  # noqa: E731
+no = lambda item: False  # noqa: E731
+
+PREFIXES = ["", "/", "..", "../", "/../", "C:\\", "C:\\..\\", "C:", "\\\\host\\share\\",
+            "\\\\?\\C:\\", "\\\\?\\UNC\\h\\s\\", "//?/", "./", "~/", "/proc/self/"]  # fmt: skip
+TRICKY = './\\:.. \x00a%*?<>|"Cé\u0301ß'
+paths = st.builds(
+    lambda pre, body: pre + body,
+    st.sampled_from(PREFIXES),
+    st.text(
+        alphabet=st.one_of(st.sampled_from(list(TRICKY)), st.characters()),
+        max_size=300,
+    ),
+)
+
+
+def _strictly_inside(p: Path, root: Path) -> bool:
+    rp, rr = os.path.realpath(p), os.path.realpath(root)
+    return rp != rr and os.path.commonpath([rp, rr]) == rr
+
+
+@pytest.fixture(scope="module")
+def prop_root(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return tmp_path_factory.mktemp("root")
+
+
+@settings(max_examples=600, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(p=paths)
+def test_safe_target_always_inside_root(prop_root: Path, p: str) -> None:
+    t = safe_target(prop_root, p)
+    if t is None:
+        return
+    assert _strictly_inside(t, prop_root)
+    rel = t.relative_to(prop_root).parts
+    assert all(len(c.encode()) <= 255 and c not in ("", ".", "..") for c in rel)
+    assert not any(ch in c for c in rel for ch in '\x00:<>"|?*\\')
+
+
+@settings(max_examples=200, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(p=paths)
+def test_plan_never_targets_claude_dir(tmp_path: Path, p: str) -> None:
+    claude = tmp_path / "claude"
+    for kwargs in ({"to": claude}, {"to": tmp_path}, {"in_place": True, "project": tmp_path}):
+        plan = plan_restore([ver(p)], claude_dir=claude, **kwargs)
+        for it in plan.items:
+            if it.action in safety.WRITES:
+                assert _strictly_inside(it.target, plan.root)
+                assert not safety._at_or_under(it.target, claude)
+
+
+@pytest.mark.parametrize(
+    ("orig", "rel"),
+    [
+        ("/home/u/a.py", "home/u/a.py"),
+        ("C:/x/y.txt", "C/x/y.txt"),
+        ("C:\\x\\y.txt", "C/x/y.txt"),
+        ("\\\\host\\share\\d\\f", "UNC/host/share/d/f"),
+        ("\\\\?\\C:\\x", "C/x"),
+        ("/p/CON.txt", "p/%43ON.txt"),
+        ("/p/a:b?.txt", "p/a%3Ab%3F.txt"),
+        ("/p/trail. ", "p/trail%2E%20"),
+        ("/p/tab\there", "p/tab%09here"),
+    ],
+)
+def test_safe_target_mapping(tmp_path: Path, orig: str, rel: str) -> None:
+    assert safe_target(tmp_path, orig) == tmp_path / rel
+
+
+@pytest.mark.parametrize(
+    "bad", ["", "/a/\x00b", "/a/../b", "..", "/", "C:\\..\\x", "/" + "x" * 256, "/a/\udcff"]
+)
+def test_safe_target_rejects(tmp_path: Path, bad: str) -> None:
+    assert safe_target(tmp_path, bad) is None
+
+
+# --- symlinks -----------------------------------------------------------------
+
+
+@posix_only
+def test_symlink_inside_root_refused(tmp_path: Path) -> None:
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    root.mkdir()
+    outside.mkdir()
+    (root / "home").symlink_to(outside)
+    assert safe_target(root, "/home/x.txt") is None
+    plan = plan_restore([ver("/home/x.txt")], claude_dir=tmp_path / "c", to=root)
+    assert plan.items[0].action == Action.SKIP_UNSAFE
+    apply_plan(plan, confirm=yes)
+    assert list(outside.iterdir()) == []
+
+
+@posix_only
+@pytest.mark.parametrize("dir_fd", [True, False])
+def test_symlink_planted_after_planning_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dir_fd: bool
+) -> None:
+    monkeypatch.setattr(safety, "_HAS_DIR_FD", dir_fd)
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    root.mkdir()
+    outside.mkdir()
+    plan = plan_restore([ver("/a/b/x.txt"), ver("/a/f.txt")], claude_dir=tmp_path / "c", to=root)
+    assert [i.action for i in plan.items] == [Action.CREATE, Action.CREATE]
+    (root / "a").symlink_to(outside)  # race: attacker swaps in a link
+    res = apply_plan(plan, confirm=yes)
+    assert all(r.error for r in res)
+    assert list(outside.iterdir()) == []
+
+
+@posix_only
+@pytest.mark.parametrize("dir_fd", [True, False])
+def test_final_component_symlink_not_followed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dir_fd: bool
+) -> None:
+    monkeypatch.setattr(safety, "_HAS_DIR_FD", dir_fd)
+    root = tmp_path / "root"
+    (root / "a").mkdir(parents=True)
+    victim = tmp_path / "victim"
+    victim.write_bytes(b"keep")
+    plan = plan_restore([ver("/a/x")], claude_dir=tmp_path / "c", to=root)
+    (root / "a" / "x").symlink_to(victim)
+    res = apply_plan(plan, confirm=yes)
+    assert res[0].error
+    assert victim.read_bytes() == b"keep"
+
+
+# --- modes --------------------------------------------------------------------
+
+
+def test_default_root_fresh_and_dry_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    plan = plan_restore([ver("/p/a.txt")], claude_dir=tmp_path / "c", now="20261211-101010")
+    assert plan.root == tmp_path / "unrm-restored" / "20261211-101010"
+    assert plan.fresh
+    assert not (tmp_path / "unrm-restored").exists()  # planning (dry-run) writes nothing
+    apply_plan(plan, confirm=yes)
+    assert (plan.root / "p" / "a.txt").read_bytes() == b"hello\n"
+    with pytest.raises(FileExistsError):
+        plan_restore([ver("/p/a.txt")], claude_dir=tmp_path / "c", now="20261211-101010")
+
+
+def test_fresh_root_created_meanwhile_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    plan = plan_restore([ver("/p/a.txt")], claude_dir=tmp_path / "c", now="x")
+    plan.root.mkdir(parents=True)
+    res = apply_plan(plan, confirm=yes)
+    assert res[0].error and not (plan.root / "p").exists()
+
+
+def test_claude_dir_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    claude = tmp_path / "claude"
+    claude.mkdir()
+    plan = plan_restore([ver("/x")], claude_dir=claude, to=claude / "out")
+    assert plan.items[0].action == Action.SKIP_CLAUDE_DIR
+    plan = plan_restore(
+        [ver(str(claude / "settings.json"))], claude_dir=claude, in_place=True, project=tmp_path
+    )
+    assert plan.items[0].action == Action.SKIP_CLAUDE_DIR
+    apply_plan(plan, confirm=yes)
+    assert list(claude.iterdir()) == []
+
+
+def test_in_place(tmp_path: Path) -> None:
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "exists.txt").write_bytes(b"mine")
+    vs = [
+        ver(str(proj / "new" / "a.txt")),
+        ver(str(proj / "exists.txt")),
+        ver(str(tmp_path / "elsewhere.txt")),
+        ver(str(proj / "p.txt"), b"x\n", quality=Quality.PARTIAL, known_lines=((1, 1),)),
+        ver("relative.txt"),
+        ver(str(proj / "CON")),  # would need escaping -> not in place
+    ]
+    plan = plan_restore(vs, claude_dir=tmp_path / "c", in_place=True, project=proj)
+    assert [i.action for i in plan.items] == [
+        Action.CREATE,
+        Action.SKIP_EXISTS,
+        Action.SKIP_UNSAFE,
+        Action.SKIP_PARTIAL_IN_PLACE,
+        Action.SKIP_UNSAFE,
+        Action.SKIP_UNSAFE,
+    ]
+    apply_plan(plan, confirm=yes)
+    assert (proj / "new" / "a.txt").read_bytes() == b"hello\n"
+    assert (proj / "exists.txt").read_bytes() == b"mine"
+    assert not (tmp_path / "elsewhere.txt").exists()
+    with pytest.raises(ValueError):
+        plan_restore(vs, claude_dir=tmp_path / "c", in_place=True)
+
+
+@posix_only
+@pytest.mark.parametrize("dir_fd", [True, False])
+def test_overwrite_keeps_backup_and_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dir_fd: bool
+) -> None:
+    monkeypatch.setattr(safety, "_HAS_DIR_FD", dir_fd)
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    f = proj / "f.sh"
+    f.write_bytes(b"old bytes")
+    f.chmod(0o751)
+    plan = plan_restore(
+        [ver(str(f), b"new")], claude_dir=tmp_path / "c", in_place=True, project=proj, force=True
+    )
+    assert plan.items[0].action == Action.OVERWRITE
+    declined = apply_plan(plan, confirm=no)
+    assert declined[0].action == Action.SKIP_EXISTS and f.read_bytes() == b"old bytes"
+    res = apply_plan(plan, confirm=yes)
+    assert res[0].error is None
+    assert f.read_bytes() == b"new"
+    assert stat.S_IMODE(f.stat().st_mode) == 0o751
+    baks = list(proj.glob("f.sh.unrm-bak-*"))
+    assert len(baks) == 1 and baks[0].read_bytes() == b"old bytes"
+    assert sorted(p.name for p in proj.iterdir()) == sorted(["f.sh", baks[0].name])
+
+
+def test_existing_without_force_skips(tmp_path: Path) -> None:
+    (tmp_path / "p").mkdir()
+    (tmp_path / "p" / "a").write_bytes(b"x")
+    plan = plan_restore([ver("/p/a")], claude_dir=tmp_path / "c", to=tmp_path)
+    assert plan.items[0].action == Action.SKIP_EXISTS
+
+
+def test_collisions_get_dup_suffix(tmp_path: Path) -> None:
+    vs = [ver("/p/a.txt", b"1"), ver("/p/a.txt", b"2"), ver("/p/d", b"file"), ver("/p/d/x", b"3")]
+    if sys.platform in ("darwin", "win32"):
+        vs.append(ver("/p/A.TXT", b"4"))
+    plan = plan_restore(vs, claude_dir=tmp_path / "c", to=tmp_path / "out")
+    names = [i.target.relative_to(plan.root).as_posix() for i in plan.items]
+    assert names[:4] == ["p/a.txt", "p/a.txt.unrm-dup1", "p/d.unrm-dup1", "p/d/x"]
+    if len(vs) == 5:
+        assert names[4] == "p/A.TXT.unrm-dup2"
+    res = apply_plan(plan, confirm=yes)
+    assert all(r.error is None and r.action == Action.CREATE for r in res)
+
+
+def test_nfc_collision(tmp_path: Path) -> None:
+    plan = plan_restore(
+        [ver("/p/caf\u00e9"), ver("/p/cafe\u0301")], claude_dir=tmp_path / "c", to=tmp_path / "o"
+    )
+    if sys.platform in ("darwin", "win32"):
+        assert plan.items[1].target.name.endswith(".unrm-dup1")
+
+
+def test_partial_suffix_and_markers(tmp_path: Path) -> None:
+    v = ver(
+        "/p/big.txt",
+        b"two\nfive",
+        quality=Quality.PARTIAL,
+        source=Source.READ_PARTIAL,
+        known_lines=((2, 2), (5, 5)),
+    )
+    plan = plan_restore([v], claude_dir=tmp_path / "c", to=tmp_path / "o")
+    assert plan.items[0].partial and plan.items[0].target.name == "big.txt.unrm-partial"
+    apply_plan(plan, confirm=yes)
+    assert plan.items[0].target.read_text() == (
+        "⟪unrm: lines 1–1 unknown⟫\ntwo\n⟪unrm: lines 3–4 unknown⟫\nfive\n"
+    )
+    bad = ver("/x", b"a\nb\n", quality=Quality.PARTIAL, known_lines=((1, 1),))
+    assert render_partial(bad).startswith("⟪unrm: partial".encode())
+
+
+def test_no_content_and_unknown(tmp_path: Path) -> None:
+    vs = [ver("/p/a", None), ver("/p/b", None, quality=Quality.UNKNOWN)]
+    plan = plan_restore(vs, claude_dir=tmp_path / "c", to=tmp_path / "o")
+    assert {i.action for i in plan.items} == {Action.SKIP_NO_CONTENT}
+    apply_plan(plan, confirm=yes)
+    assert not (tmp_path / "o").exists()
+
+
+def test_with_content_uses_api(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unrm.engine import api
+
+    from .fakes import record
+
+    v = ver("/p/a", None)
+    rec = record("/p/a", [v])
+    monkeypatch.setattr(api, "content", lambda r, x: b"loaded")
+    assert safety.with_content(rec, v).content == b"loaded"
