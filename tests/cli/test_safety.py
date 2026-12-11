@@ -297,3 +297,14 @@ def test_with_content_uses_api(monkeypatch: pytest.MonkeyPatch) -> None:
     rec = record("/p/a", [v])
     monkeypatch.setattr(api, "content", lambda r, x: b"loaded")
     assert safety.with_content(rec, v).content == b"loaded"
+
+
+@posix_only
+def test_fresh_root_parent_symlink_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (tmp_path / "unrm-restored").symlink_to(elsewhere)
+    plan = plan_restore([ver("/p/a")], claude_dir=tmp_path / "c", now="t")
+    assert apply_plan(plan, confirm=yes)[0].error
+    assert list(elsewhere.iterdir()) == []

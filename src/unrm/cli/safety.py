@@ -449,6 +449,8 @@ def apply_plan(plan: RestorePlan, *, confirm: Callable[[PlannedWrite], bool]) ->
         try:
             if plan.fresh:
                 os.makedirs(root.parent, exist_ok=True)
+                if _is_link(os.lstat(root.parent)):
+                    raise OSError(f"{root.parent.name} is a symlink")
                 os.mkdir(root)  # fails if it exists
             elif not plan.in_place:
                 os.makedirs(root, exist_ok=True)
