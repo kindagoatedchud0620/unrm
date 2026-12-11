@@ -1,21 +1,19 @@
 # unrm progress
 
-**Phase:** 3 — Build (Gate 1 approved)
+**Phase:** 4 — Verify (red-team, verifier, fresh-eyes running in parallel)
 
 ## Done
-- Phase 0: skeleton, CLAUDE.md, 10 agents, name check.
-- Phase 1: docs/research/log-format.md, docs/research/teardown.md.
-- Phase 2: docs/design.md (+ §10 critic revisions), frozen engine/api.py and cli/safety.py.
-- fixture-smith: tests/fixturegen.py, 55 scenarios, 65 tests green (commit fede667).
-
-## In progress (parallel, each in its own worktree)
-- engine-builder: src/unrm/engine/
-- cli-builder: src/unrm/cli/ + restore safety layer
-- tui-builder: src/unrm/tui/
+- Phase 0–2: skeleton, recon (docs/research/), design + critic revisions (docs/design.md), frozen APIs.
+- Phase 3: fixtures (55 scenarios), engine, CLI + safety layer, TUI — all merged to main.
+  222 tests green, ruff + mypy clean.
+- First real-log numbers (engine-builder, read-only): scan median 1.38 s warm (target ≤ 2.0 s);
+  verify 525/534 = 98.3% exact (to be investigated by verifier).
 
 ## Next
-- Merge one branch at a time (engine → cli → tui), full pytest + ruff after each.
-- Phase 4: red-team, verifier, fresh-eyes in parallel.
+- Triage Phase 4 findings → fix tasks → repeat until red-team items fixed/accepted, mismatches explained.
+- Phase 5: README, demo, CI, packaging → GATE 2.
 
-## Blockers
-- none
+## Known issues
+- `restore --dry-run` output doesn't say clearly that nothing was written.
+- R8 rewind/branch barrier not implemented.
+- cleanupPeriodDays default (30) unverified.
