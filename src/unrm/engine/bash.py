@@ -6,6 +6,7 @@ parse() turns one Bash tool command into file operations on canonical paths:
   ("heredoc", path, body, quoted)  `cat > f <<'EOF'` (only `cat`, one `>` target)
   ("untracked", path, soft)        some unknown write; soft = only matters if path is tracked
   ("tree", dir)                    repo-wide git command: every tracked path under dir (soft)
+  ("untrackedtree", path)          operand of an unknown command: path and all under it (soft)
   ("untrackedglob", pattern, rec)  soft untracked for tracked paths matching a glob
 """
 
@@ -406,8 +407,8 @@ def _command(
 def _git_repo_wide(sub: str, args: list[str]) -> bool:
     if sub in GIT_REPO_WIDE:
         return True
-    if sub == "stash":
-        return args[:1] in (["pop"], ["apply"])
+    if sub == "stash":  # plain/push/save revert the working tree, pop/apply rewrite it
+        return not args or args[0].startswith("-") or args[0] in ("push", "save", "pop", "apply")
     if sub == "reset":
         return "--hard" in args
     if sub == "checkout":  # `checkout <branch>`; `checkout -- f` / `checkout -b new` name no files
@@ -480,15 +481,20 @@ def _mv_cp(verb: str, args: list[str], cwd: str | None, res: Parsed) -> None:
 def _catch_all(words: list[str], body: str, cwd: str | None, res: Parsed) -> None:
     """R4: an unknown command may write any path it names; mark them (soft) untracked."""
     seen: set[str] = set()
-    cands = [w for w in words if not w.startswith("-")]
+    # RT-03: a plain operand may be a directory the command rewrites (`black src/`, `prettier
+    # -w .`), so it taints every tracked path under it. shortcut: read-only tools not in
+    # READ_ONLY (`pytest tests/`) taint too; add them to READ_ONLY when they cost real exacts.
     for w in words:
-        cands += _FRAGMENT.findall(w)
-    cands += _FRAGMENT.findall(body)[:_MAX_FRAGMENTS]
-    for w in cands:
+        p = None if w.startswith("-") else _resolve(w, cwd)
+        if p is not None and p != "/" and p not in seen:
+            seen.add(p)
+            res.ops.append(("untrackedtree", p))
+    frags = [f for w in words for f in _FRAGMENT.findall(w)]
+    for w in frags + _FRAGMENT.findall(body)[:_MAX_FRAGMENTS]:
         w = w.strip(".,:;") if not w.startswith(".") else w.rstrip(",:;")
-        if w in seen or not w or w in (".", ".."):
+        if not w or w in (".", ".."):
             continue
-        seen.add(w)
         p = _resolve(w, cwd)
-        if p is not None:
+        if p is not None and p not in seen:
+            seen.add(p)
             res.ops.append(("untracked", p, True))

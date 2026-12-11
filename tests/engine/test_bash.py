@@ -10,7 +10,7 @@ def ops(cmd: str, cwd: str | None = CWD) -> list[tuple]:
 
 
 def hard(cmd: str) -> list[tuple]:
-    return [o for o in ops(cmd) if not (o[0] == "untracked" and o[2])]
+    return [o for o in ops(cmd) if not ((o[0] == "untracked" and o[2]) or o[0] == "untrackedtree")]
 
 
 def test_rm_operands_and_flags() -> None:
@@ -61,11 +61,11 @@ def test_redirects_and_catch_all() -> None:
     assert ops("echo hi > f.txt 2>&1") == [("untracked", "/w/p/f.txt", True)]
     assert ops("ls 2>/dev/null") == []
     assert ops("grep -n x a.py | head") == []
-    assert ("untracked", "/w/p/s.txt", True) in ops("sed -i '' 's/a/b/' s.txt")
+    assert ("untrackedtree", "/w/p/s.txt") in ops("sed -i '' 's/a/b/' s.txt")
     assert ops("sed -n 1,2p s.txt") == []
     inline = ops("python3 - <<'PY'\nopen('a.py','w').write('x')\nPY")
     assert ("untracked", "/w/p/a.py", True) in inline
-    assert ("untracked", "/w/p/g.py", True) in ops("git checkout -- g.py")
+    assert ("untrackedtree", "/w/p/g.py") in ops("git checkout -- g.py")
     assert ops("git status && git diff a.py") == []
 
 
