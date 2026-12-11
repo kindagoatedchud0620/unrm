@@ -1,0 +1,423 @@
+"""Regression tests for docs/review/red-team.md (engine side). All data is synthetic."""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
+
+from tests.fixturegen import Tree, canon, dumps
+from unrm.engine import api
+from unrm.engine.records import DUP_CONFLICT, parse_ts
+
+
+def scan(t: Tree) -> api.Index:
+    t.finish()
+    return api.scan(t.claude)
+
+
+def rec_of(idx: api.Index, path: str) -> api.FileRecord:
+    return idx.files[canon(path)]
+
+
+# RT-01 ---------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("cmd", "src"),
+    [
+        ("cp /elsewhere/x.txt a.txt", "Bash cp"),
+        ("mv /elsewhere/x.txt a.txt", "Bash mv"),
+        ("echo x > a.txt.tmp && mv -f a.txt.tmp a.txt", "Bash mv"),
+        ("cp /elsewhere/a.txt .", "Bash cp"),  # into the cwd: target is ./a.txt
+    ],
+)
+def test_mv_cp_untracked_source_over_tracked_marks_unknown(
+    tmp_path: Path, cmd: str, src: str
+) -> None:
+    t = Tree(tmp_path)
+    s = t.session()
+    s.write("a.txt", "v1\n")
+    s.bash(cmd)
+    rec = rec_of(scan(t), s.abs("a.txt"))
+    assert rec.versions[-1].quality is api.Quality.UNKNOWN
+    assert rec.versions[-1].source.value == src
+    assert rec.stale_by is not None
+
+
+def test_mv_tracked_source_still_carries_state(tmp_path: Path) -> None:
+    t = Tree(tmp_path)
+    s = t.session()
+    s.write("a.txt.tmp", "new\n")
+    s.write("a.txt", "old\n")
+    s.bash("mv -f a.txt.tmp a.txt")
+    rec = rec_of(scan(t), s.abs("a.txt"))
+    assert rec.best is not None and rec.best.quality is api.Quality.EXACT
+    assert api.content(rec, rec.best) == b"new\n" and rec.stale_by is None
+
+
+# RT-02 ---------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "git reset --hard",
+        "git reset --hard HEAD~1",
+        "git stash",
+        "git stash -u",
+        "git stash push -m wip",
+        "git stash pop",
+        "git checkout other-branch",
+        "git switch dev",
+        "git pull",
+    ],
+)
+def test_git_worktree_rewrites_untrack_repo_files(tmp_path: Path, cmd: str) -> None:
+    t = Tree(tmp_path)
+    s = t.session()
+    s.write("sub/d.txt", "d\n")
+    s.bash(cmd)
+    assert rec_of(scan(t), s.abs("sub/d.txt")).versions[-1].quality is api.Quality.UNKNOWN
+
+
+# RT-03 ---------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "cmd", ["ruff format src/", "black .", "prettier -w .", "rsync -a ../backup/ .", "black src"]
+)
+def test_dir_operand_taints_children(tmp_path: Path, cmd: str) -> None:
+    t = Tree(tmp_path)
+    s = t.session()
+    s.write("src/e.py", "x = 1\n")
+    s.bash(cmd)
+    assert rec_of(scan(t), s.abs("src/e.py")).versions[-1].quality is api.Quality.UNKNOWN
+
+
+@pytest.mark.parametrize("cmd", ["cd src", "cd src && ls", "ls src/", "git add ."])
+def test_cd_and_read_only_dir_operands_do_not_taint(tmp_path: Path, cmd: str) -> None:
+    t = Tree(tmp_path)
+    s = t.session()
+    s.write("src/e.py", "x = 1\n")
+    s.bash(cmd)
+    assert rec_of(scan(t), s.abs("src/e.py")).versions[-1].quality is api.Quality.EXACT
+
+
+# RT-04 ---------------------------------------------------------------------------------
+
+
+def test_mv_ambiguous_dest_is_unknown(tmp_path: Path) -> None:
+    t = Tree(tmp_path)
+    s = t.session()
+    s.write("o19.txt", "o\n")
+    s.bash("mv o19.txt dir")
+    idx = scan(t)
+    src = rec_of(idx, s.abs("o19.txt"))
+    assert src.removed_by is not None and src.removed_by.source is api.Source.BASH_MV
+    assert src.versions[-1].quality is api.Quality.ABSENT
+    dst = idx.files.get(canon(s.abs("dir")))
+    assert dst is None or dst.best is None
+
+
+def test_mv_dotted_rename_still_exact(tmp_path: Path) -> None:
+    t = Tree(tmp_path)
+    s = t.session()
+    s.write("a.py", "a\n")
+    s.bash("mv a.py b.py")
+    rec = rec_of(scan(t), s.abs("b.py"))
+    assert rec.best is not None and api.content(rec, rec.best) == b"a\n"
+
+
+# RT-05 / RT-06 -------------------------------------------------------------------------
+
+
+def test_text_block_non_string_does_not_crash(tmp_path: Path) -> None:
+    t = Tree(tmp_path)
+    s = t.session()
+    s.raw(
+        {
+            "type": "assistant",
+            "uuid": "u1",
+            "message": {
+                "content": [
+                    {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "/x"}}
+                ]
+            },
+        }
+    )
+    s.raw(
+        {
+            "type": "user",
+            "uuid": "u2",
+            "message": {
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": [{"text": 5}]},
+                ]
+            },
+        }
+    )
+    idx = scan(t)
+    assert idx.stats.skipped["read_unparsed"] == 1
+
+
+@pytest.mark.parametrize("ts", ["0001-01-01T00:00:00+14:00", "9999-12-31T23:59:59-14:00"])
+def test_parse_ts_out_of_range_returns_none(tmp_path: Path, ts: str) -> None:
+    assert parse_ts(ts) is None
+    t = Tree(tmp_path)
+    s = t.session()
+    rec = {"type": "user", "timestamp": ts, "message": {"content": [{"type": "tool_result"}]}}
+    s.raw(rec)
+    assert scan(t).stats.skipped["bad_timestamp"] == 1
+
+
+def _base_lines(root: Path) -> list[dict[str, Any]]:
+    t = Tree(root)
+    s = t.session()
+    s.write("a.py", "a\nb\n")
+    s.edit("a.py", "b", "c")
+    s.read("a.py")
+    s.bash("rm -r sub && mv a.py b.py", edit_diff={"a.py": ("a\nc\n", "a\nd\n")})
+    s.snapshot({"a.py": "a\nd\n", "n.py": None})
+    sub = s.subagent(version="2.1.326")
+    t.files[canon(sub.abs("z.py"))] = "z\n"
+    sub.read("z.py")
+    return [json.loads(x) for x in s.lines + sub.lines]
+
+
+_ODD: list[Any] = [
+    None,
+    5,
+    -1,
+    10**30,
+    1.5e308,
+    True,
+    "",
+    "x",
+    "0001-01-01T00:00:00+14:00",
+    "9999-12-31T23:59:59-14:00",
+    "2026-13-45T99:99:99Z",
+    [],
+    ["a", 1],
+    {},
+    {"text": 5},
+    {"type": "text", "text": ["x"]},
+]
+
+
+def _mutate(obj: Any, data: st.DataObject) -> Any:
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            choice = data.draw(st.integers(0, 12))
+            if choice == 0:
+                continue  # missing key
+            out[k] = data.draw(st.sampled_from(_ODD)) if choice == 1 else _mutate(v, data)
+        return out
+    if isinstance(obj, list):
+        return [_mutate(x, data) for x in obj]
+    return data.draw(st.sampled_from(_ODD)) if data.draw(st.integers(0, 8)) == 0 else obj
+
+
+@settings(
+    max_examples=100, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture]
+)
+@given(st.data())
+def test_mutated_records_never_crash(tmp_path_factory: pytest.TempPathFactory, data: Any) -> None:
+    root = tmp_path_factory.mktemp("fuzz")
+    lines = [_mutate(r, data) for r in _base_lines(root)]
+    proj = root / ".claude" / "projects" / "p"
+    proj.mkdir(parents=True, exist_ok=True)
+    (proj / "s.jsonl").write_text("".join(dumps(x) + "\n" for x in lines))
+    idx = api.scan(root / ".claude")
+    for rec in idx.files.values():
+        for v in rec.versions:
+            api.content(rec, v)
+    api.verify(idx)
+
+
+# RT-08 ---------------------------------------------------------------------------------
+
+
+def test_many_multi_path_ops_scale(tmp_path: Path) -> None:
+    proj = tmp_path / ".claude" / "projects" / "p"
+    proj.mkdir(parents=True)
+    out = []
+    for i in range(20_000):
+        p = f"/w/d{i % 50}/f{i}.txt"
+        out.append(
+            {
+                "type": "assistant",
+                "uuid": f"a{i}",
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": f"w{i}",
+                            "name": "Write",
+                            "input": {"file_path": p, "content": "x\n"},
+                        }
+                    ]
+                },
+            }
+        )
+        out.append(
+            {
+                "type": "user",
+                "uuid": f"r{i}",
+                "message": {"content": [{"type": "tool_result", "tool_use_id": f"w{i}"}]},
+            }
+        )
+    for i in range(2_000):
+        cmd = f"rm -rf /q{i} && mv /w/d{i % 50}/none{i} /w/r{i}/ && rm /w/d{i % 50}/*.x"
+        out.append(
+            {
+                "type": "assistant",
+                "uuid": f"b{i}",
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": f"c{i}",
+                            "name": "Bash",
+                            "input": {"command": cmd},
+                        }
+                    ]
+                },
+            }
+        )
+        out.append(
+            {
+                "type": "user",
+                "uuid": f"s{i}",
+                "message": {"content": [{"type": "tool_result", "tool_use_id": f"c{i}"}]},
+                "toolUseResult": {"stdout": "", "stderr": "", "interrupted": False},
+            }
+        )
+    (proj / "s.jsonl").write_text("".join(dumps(x) + "\n" for x in out))
+    t0 = time.perf_counter()
+    idx = api.scan(tmp_path / ".claude")
+    assert time.perf_counter() - t0 < 5
+    assert len(idx.files) == 20_000
+
+
+# RT-09 ---------------------------------------------------------------------------------
+
+
+def test_cross_session_skew_detected_by_original_file(tmp_path: Path) -> None:
+    t = Tree(tmp_path)
+    a, b = t.session(), t.session()
+    a.write("f.txt", "A-old\n")
+    t.clock -= timedelta(hours=1)  # B's clock is behind, so B sorts before A
+    b.write("f.txt", "B-new\n")  # originalFile = A-old proves A came first
+    rec = rec_of(scan(t), a.abs("f.txt"))
+    assert rec.best is not None
+    assert api.content(rec, rec.best) == b"B-new\n" or rec.best.warnings
+    assert rec.versions[-1].quality is not api.Quality.EXACT
+
+
+def test_same_session_revert_is_not_skew(tmp_path: Path) -> None:
+    t = Tree(tmp_path)
+    a, b = t.session(), t.session()
+    a.write("f.txt", "v1\n")
+    b.write("f.txt", "v2\n")
+    a.write("f.txt", "v1\n")  # base v2 == current state: a real revert
+    rec = rec_of(scan(t), a.abs("f.txt"))
+    assert rec.versions[-1].quality is api.Quality.EXACT
+
+
+# RT-11 ---------------------------------------------------------------------------------
+
+
+def test_conflicting_duplicate_uuid_warns(tmp_path: Path) -> None:
+    t = Tree(tmp_path)
+    c = t.session()
+    c.write("g.txt", "first\n")
+    t.finish()
+    d = t.projects / "other" / "d.jsonl"
+    d.parent.mkdir(parents=True)
+    d.write_text("\n".join(x.replace("first", "second") for x in c.lines) + "\n")
+    os.utime(d, (c.path.stat().st_mtime + 10,) * 2)
+    idx = api.scan(t.claude)
+    assert idx.stats.skipped["dup_conflict"] >= 1
+    rec = rec_of(idx, c.abs("g.txt"))
+    assert rec.best is not None and api.content(rec, rec.best) == b"first\n"
+    assert DUP_CONFLICT in rec.best.warnings
+
+
+def test_identical_duplicates_do_not_warn(tmp_path: Path) -> None:
+    t = Tree(tmp_path)
+    c = t.session()
+    c.write("g.txt", "first\n")
+    t.session(resume_from=c)
+    idx = scan(t)
+    assert idx.stats.skipped["dup_conflict"] == 0
+    assert idx.stats.duplicates > 0
+
+
+# RT-12 ---------------------------------------------------------------------------------
+
+
+def test_symlinked_blob_ignored(tmp_path: Path) -> None:
+    t = Tree(tmp_path)
+    s = t.session()
+    s.snapshot({"linked.txt": "inside\n"})
+    t.finish()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret\n")
+    (blob,) = (t.file_history / s.session_id).iterdir()
+    blob.unlink()
+    blob.symlink_to(outside)
+    idx = api.scan(t.claude)
+    assert idx.stats.skipped["unsafe_blob"] == 1
+    rec = idx.files.get(canon(s.abs("linked.txt")))
+    assert rec is None or all(v.source is not api.Source.FILE_HISTORY for v in rec.versions)
+
+
+# RT-16 ---------------------------------------------------------------------------------
+
+
+def test_read_fallback_long_line_not_full(tmp_path: Path) -> None:
+    t = Tree(tmp_path)
+    s = t.session()
+    sub = s.subagent(version="2.1.326")  # old subagent: Read results without toolUseResult
+    t.files[canon(sub.abs("long.txt"))] = "short\n" + "y" * 2000 + "\n"
+    sub.read("long.txt")
+    idx = scan(t)
+    assert canon(sub.abs("long.txt")) not in idx.files
+    assert idx.stats.skipped["read_truncated"] == 1
+
+
+# RT-17 ---------------------------------------------------------------------------------
+
+
+def _respace(line: str) -> str:
+    """Default json.dumps separators and reversed key order (type no longer first)."""
+
+    def rev(o: Any) -> Any:
+        if isinstance(o, dict):
+            return {k: rev(v) for k, v in reversed(list(o.items()))}
+        return [rev(x) for x in o] if isinstance(o, list) else o
+
+    return json.dumps(rev(json.loads(line)), ensure_ascii=False)
+
+
+def test_noncompact_records_parsed(tmp_path: Path) -> None:
+    t = Tree(tmp_path)
+    s = t.session()
+    s.write("a.py", "a\n")
+    s.snapshot({"b.py": "b\n"})
+    s.raw({"type": "mystery-record", "filePath": "/w/m.py"})
+    compact = {p: r.best.sha256 for p, r in scan(t).files.items() if r.best}
+    s.lines = [_respace(x) for x in s.lines]
+    idx = scan(t)
+    assert {p: r.best.sha256 for p, r in idx.files.items() if r.best} == compact
+    assert len(compact) == 2
+    assert idx.stats.unknown_shapes["mystery-record"] == 1
