@@ -91,6 +91,8 @@ class FileRecord:
     removed_by: Version | None = None  # last BASH_RM / BASH_MV that removed it, if logged
     moved_to: str | None = None
     binary: bool = False  # only seen as image/binary; not rebuildable
+    stale_by: Version | None = None  # first UNKNOWN/untracked event after `best`, if any:
+    # best is then "exact as of best.ts", not the file's last content. Always surface this.
 
 
 @dataclass
@@ -136,6 +138,7 @@ class VerifyReport:
     exact: int
     skipped: Counter[str]  # reason -> count (not exact-sourced, changed by Bash, binary...)
     items: list[VerifyItem]
+    stale_match: int = 0  # files whose newest state is UNKNOWN but still equal best on disk
     by_source: dict[str, tuple[int, int]] = field(default_factory=dict)  # src: (exact, checked)
 
     @property
