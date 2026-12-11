@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+.venv/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.hypothesis/
+unrm-restored/
+/tmp/
+.claude/settings.local.json
+.claude/worktrees/

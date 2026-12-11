@@ -1,0 +1,49 @@
+[project]
+name = "unrm"
+version = "0.1.0"
+description = "Get back files Claude Code wrote, edited or read, even after rm, from its own local logs."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "kindagoatedchud0620" }]
+requires-python = ">=3.10"
+keywords = ["claude-code", "recovery", "undelete", "rm", "cli"]
+classifiers = [
+    "Environment :: Console",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Topic :: System :: Recovery Tools",
+]
+dependencies = [
+    "typer>=0.12",
+    "rich>=13",
+    "textual>=0.80",
+    "orjson>=3.9",
+]
+
+[project.scripts]
+unrm = "unrm.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8", "hypothesis>=6", "ruff>=0.6", "mypy>=1.10", "pytest-asyncio>=0.23"]
+
+[build-system]
+requires = ["uv_build>=0.13.8,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM"]
+
+[tool.mypy]
+python_version = "3.10"
+ignore_missing_imports = true
+check_untyped_defs = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
