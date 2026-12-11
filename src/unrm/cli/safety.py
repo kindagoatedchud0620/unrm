@@ -240,10 +240,14 @@ def plan_restore(
     elif to is not None:
         root = Path(os.path.abspath(to))
     else:
-        root = Path(os.path.abspath("unrm-restored")) / now
+        base = Path(os.path.abspath("unrm-restored"))
         fresh = True
-        if os.path.lexists(root):
-            raise FileExistsError(f"output folder already exists: {root}")
+        # same-second restores get "-2", "-3"...; apply_plan still creates the root with O_EXCL
+        names = [now] + [f"{now}-{n}" for n in range(2, 100)]
+        free = [base / n for n in names if not os.path.lexists(base / n)]
+        if not free:
+            raise FileExistsError(f"output folders already exist: {base / now}[-2..-99]")
+        root = free[0]
 
     items: list[PlannedWrite | None] = []
     pending: list[tuple[int, Version, Path, bool]] = []  # survivors of the per-item checks

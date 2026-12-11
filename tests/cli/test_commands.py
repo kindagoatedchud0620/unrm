@@ -231,14 +231,15 @@ def test_restore_refuses_claude_dir(env) -> None:
     assert js(r)["items"][0]["action"] == "skip: target inside claude dir"
 
 
-def test_restore_root_exists_refused(env, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_restore_same_second_gets_new_root(env, monkeypatch: pytest.MonkeyPatch) -> None:
     work, _ = env
     from unrm.cli import safety
 
     real = safety.plan_restore
     monkeypatch.setattr(safety, "plan_restore", lambda *a, **k: real(*a, **k, now="fixed"))
     assert run("restore", "/proj/src/gone.py").exit_code == 0
-    assert run("restore", "/proj/src/gone.py").exit_code == 3
+    assert run("restore", "/proj/src/gone.py").exit_code == 0
+    assert (work / "unrm-restored" / "fixed-2").is_dir()
 
 
 def test_restore_loads_held_back_content(env, monkeypatch: pytest.MonkeyPatch) -> None:

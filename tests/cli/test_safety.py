@@ -152,8 +152,8 @@ def test_default_root_fresh_and_dry_run(tmp_path: Path, monkeypatch: pytest.Monk
     assert not (tmp_path / "unrm-restored").exists()  # planning (dry-run) writes nothing
     apply_plan(plan, confirm=yes)
     assert (plan.root / "p" / "a.txt").read_bytes() == b"hello\n"
-    with pytest.raises(FileExistsError):
-        plan_restore([ver("/p/a.txt")], claude_dir=tmp_path / "c", now="20261211-101010")
+    again = plan_restore([ver("/p/a.txt")], claude_dir=tmp_path / "c", now="20261211-101010")
+    assert again.root.name == "20261211-101010-2"  # never reuses an existing folder
 
 
 def test_fresh_root_created_meanwhile_fails(
@@ -402,3 +402,12 @@ def test_rendered_table_has_no_raw_controls(s: str) -> None:
     t.add_row(_e(s))
     Console(file=buf, width=200, color_system=None).print(t)
     assert not (_FORBIDDEN - {"\n"}) & set(buf.getvalue())
+
+
+def test_same_second_default_roots_get_suffix(tmp_path, monkeypatch) -> None:
+    from unrm.cli import safety
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "unrm-restored" / "20260101-000000").mkdir(parents=True)
+    plan = safety.plan_restore([], claude_dir=tmp_path / ".claude", now="20260101-000000")
+    assert plan.root.name == "20260101-000000-2"
