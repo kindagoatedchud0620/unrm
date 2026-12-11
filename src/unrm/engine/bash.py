@@ -181,6 +181,8 @@ _DQ_ESC = re.compile(r"""\\([\\"$`\n])""")
 
 
 def _unquote(word: str) -> str:
+    if "'" not in word and '"' not in word and "\\" not in word:
+        return word
     out = []
     for p in _PIECE.findall(word):
         if p[0] == "'":
@@ -208,7 +210,7 @@ def _tokens(script: str) -> list[str] | None:
 
 
 def _is_punct(tok: str) -> bool:
-    return bool(tok) and all(c in "();<>|&\n" for c in tok)
+    return bool(tok) and not tok.strip("();<>|&\n")
 
 
 def _segments(tokens: list[str]) -> list[tuple[list[str], bool]]:
