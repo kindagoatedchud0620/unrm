@@ -512,6 +512,12 @@ class Scanner:
                 else:
                     note = "written by Bash heredoc with unknown content; state unknown"
                     ev("unknown", p, Source.BASH_UNTRACKED, note=note, **kw)
+            elif k == "tree":
+                note = "repo-wide git command may have changed it; state unknown"
+                ev("unknown_tree", op[1], Source.BASH_UNTRACKED, note=note, **kw)
+            elif k == "untrackedglob":
+                note = "may have been changed by Bash; state unknown"
+                ev("unknown_glob", op[1], Source.BASH_UNTRACKED, op[2], note=note, **kw)
             elif k == "untracked" and op[1] not in diffed:
                 note = "may have been changed by Bash; state unknown"
                 ev("unknown", op[1], Source.BASH_UNTRACKED, soft=op[2], note=note, **kw)

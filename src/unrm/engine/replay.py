@@ -1,7 +1,8 @@
 """Event model and the per-file state machine (design §2.3 with R1-R7).
 
 States are immutable tuples: ("U",) unknown, ("A",) absent, ("E", text) exact,
-("P", {line_no: text}, total_or_None) partial. Text is the file decoded as UTF-8 with
+("P", {line_no: text}, total_or_None, no_nl_line_or_None) partial (no_nl: the known last
+line that has no trailing newline). Text is the file decoded as UTF-8 with
 surrogateescape, so encode(text) gives back the exact bytes.
 """
 
@@ -253,16 +254,16 @@ def run(events: Iterable[Ev]) -> dict[str, PathLog]:
 
     for ev in events:
         k = ev.kind
-        if k in ("rm_tree", "rmglob"):
-            recursive = ev.data
-            if k == "rm_tree":
-                pk = group_key(ev.path or "")
+        if k in ("rm_tree", "rmglob", "unknown_tree", "unknown_glob"):
+            recursive = True if k == "unknown_tree" else ev.data
+            pk = group_key(ev.path or "")
+            if k.endswith("_tree"):
                 hits = [g for g in logs if g == pk or (recursive and under(g, pk))]
             else:
-                pat = group_key(ev.path or "")
-                hits = [g for g in logs if _glob_match(pat, g, recursive)]
+                hits = [g for g in logs if _glob_match(pk, g, recursive)]
+            kind = "rm" if k.startswith("rm") else "unknown"
             for g in hits:
-                apply(logs[g].display, derived(ev, "rm", logs[g].display))
+                apply(logs[g].display, derived(ev, kind, logs[g].display))
         elif k in ("mv", "cp"):
             srcs, dst, into = ev.data
             dk = group_key(dst)
