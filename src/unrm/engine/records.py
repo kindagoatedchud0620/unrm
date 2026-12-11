@@ -72,16 +72,21 @@ _CUT_MARKS = ("[truncated]", "... (truncated)")
 
 def _unknown_with_path(line: bytes) -> bool:
     """A record type we don't know that names a file: decode it so unknown_shapes counts it.
-    Lines not starting with a compact `{"type":"` (other key order, spaced JSON) fail safe:
-    any file-path key means decode."""
+    Spaced JSON (not what Claude Code writes) fails safe: any file-path key means decode."""
     if not line.startswith(b'{"type":"'):
-        return any(k in line for k in FILE_PATH_KEYS)
+        return b'": ' in line[:200] and any(k in line for k in FILE_PATH_KEYS)
     end = line.find(b'"', 9)
     return (
         end > 0
         and line[9:end].decode("utf-8", "replace") not in KNOWN_TYPES
         and any(k in line for k in FILE_PATH_KEYS)
     )
+
+
+def _fingerprint(data: bytes) -> int:
+    """Cheap identity for duplicate checks: length plus both ends.
+    shortcut: a same-length change only in the middle of a >16 KiB line is missed."""
+    return hash((len(data), data[:8192], data[-8192:]))
 
 
 def parse_ts(v: Any) -> datetime | None:
@@ -172,7 +177,8 @@ class Scanner:
                 if not (
                     b'"tool_use"' in line
                     or b'"tool_result"' in line
-                    or b'"file-history-' in line
+                    or b'"file-history-' in head
+                    or b'"file-history-' in line[-160:]  # key order changed: type last
                     or b'"edited_text_file"' in line[:1024]
                     or _unknown_with_path(line)
                 ):
@@ -189,7 +195,7 @@ class Scanner:
                 uuid = rec.get("uuid")
                 if isinstance(uuid, str):
                     # real duplicates (resumed/forked sessions) are byte-identical copies
-                    h = hash(line.rstrip())
+                    h = _fingerprint(line.rstrip())
                     first = self.uuids.get(uuid)
                     if first is not None:
                         st.duplicates += 1
@@ -257,7 +263,7 @@ class Scanner:
 
     def _dup_block(self, tid: str, b: Any) -> bool:
         """True if tool id tid was seen before (counted); flags it if the block differs."""
-        h = hash(orjson.dumps(b))
+        h = _fingerprint(orjson.dumps(b))
         first = self.block_hash.get(tid)
         if first is None and tid not in self.results:
             self.block_hash[tid] = h
@@ -312,12 +318,10 @@ class Scanner:
             if not isinstance(tid, str):
                 continue
             if tid in self.results:
+                # shortcut: a re-used result id is not compared (its tool_use is), add if seen
                 self.stats.duplicates += 1
-                if self.block_hash.get("r" + tid) != hash(orjson.dumps(b)):
-                    self._conflict(tid, None)
                 continue
             self.results.add(tid)
-            self.block_hash["r" + tid] = hash(orjson.dumps(b))
             pend = self.pending.pop(tid, None)
             if pend is None:
                 continue
