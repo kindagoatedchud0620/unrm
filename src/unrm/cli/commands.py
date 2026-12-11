@@ -7,8 +7,9 @@ import fnmatch
 import json
 import os
 import re
+import shlex
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Any
@@ -19,15 +20,50 @@ from rich.markup import escape
 from rich.table import Table
 
 from unrm.cli import safety
+from unrm.cli.text import (
+    best_label,
+    clean,
+    clean_text,
+    display_root,
+    local_ts,
+    stale_note,
+    tz_label,
+    what,
+)
 from unrm.engine import api
 from unrm.engine.api import DiskStatus, FileRecord, Filter, Index, Quality, Version
 
 OK, NOTHING, USAGE, REFUSED, PARTIAL_ONLY = 0, 1, 2, 3, 4
 
+EPILOG = """\
+Run bare `unrm` in a terminal to open the interactive browser (TUI).
+
+Times (T): ISO-8601 (2026-12-01T14:03:22, trailing Z = UTC), YYYY-MM-DD (local
+midnight) or relative 30m / 3h / 2d / 1w. Naive times are local.
+
+Exit codes: 0 ok; 1 nothing matched or nothing written; 2 usage error;
+3 refused for safety (unsafe path, claude dir, --force without a terminal, write
+error); 4 only partial rebuilds written.
+
+Claude Code deletes old sessions; default 30 days (cleanupPeriodDays in
+settings.json). Files only touched in deleted sessions can't be recovered.
+See `unrm doctor`."""
+
+RESTORE_EPILOG = """\
+Without --to, files go to a new ./unrm-restored/<time>/ folder that mirrors each
+file's full original path (e.g. unrm-restored/<time>/home/me/proj/a.py).
+
+--project filters the files to that folder; with --in-place it is also the only
+folder written to. --in-place creates missing files only. --force allows
+overwriting existing files (in place too): it asks y/N per file in a terminal and
+keeps a <name>.unrm-bak-<time> copy first. Partial rebuilds are skipped unless
+--yes-partial; they are written as <name>.unrm-partial and never in place."""
+
 app = typer.Typer(
     add_completion=False,
     no_args_is_help=False,
     help="Get back files Claude Code wrote, edited or read, from its local logs.",
+    epilog=EPILOG,
 )
 
 
@@ -69,8 +105,7 @@ def _iso(dt: datetime | None) -> str | None:
     return dt.isoformat() if dt else None
 
 
-def _short(dt: datetime | None) -> str:
-    return dt.astimezone().strftime("%Y-%m-%d %H:%M") if dt else "—"
+_short = local_ts
 
 
 def _session(v: Version | None) -> str | None:
@@ -83,13 +118,25 @@ def _get(ctx: typer.Context) -> Ctx:
     return obj
 
 
+# C1 and bidi controls are legal raw in JSON strings; \u-escape them so `cat` is safe too
+_JSON_UNSAFE = re.compile("[\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+
+
 def _emit_json(c: Ctx, data: Any) -> None:
-    c.out.file.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    text = json.dumps(data, indent=2, ensure_ascii=False)
+    c.out.file.write(_JSON_UNSAFE.sub(lambda m: f"\\u{ord(m.group()):04x}", text) + "\n")
+
+
+def _e(s: object) -> str:
+    """Untrusted string -> safe Rich markup."""
+    return escape(clean(str(s)))
 
 
 def _scan(c: Ctx, flt: Filter | None = None) -> Index:
     if not c.claude_dir.is_dir():
-        c.err.print(f"unrm: claude dir not found: {escape(str(c.claude_dir))}")
+        c.err.print(
+            f"unrm: claude dir not found: {_e(c.claude_dir)} (set --claude-dir or UNRM_CLAUDE_DIR)"
+        )
         raise typer.Exit(USAGE)
     index = api.scan(c.claude_dir, flt)
     if c.verbose:
@@ -101,7 +148,7 @@ def _scan(c: Ctx, flt: Filter | None = None) -> Index:
         for name, counter in (("skipped", s.skipped), ("unknown shapes", s.unknown_shapes)):
             if counter:
                 pairs = ", ".join(f"{k}={n}" for k, n in counter.most_common())
-                c.err.print(f"{name}: {escape(pairs)}")
+                c.err.print(f"{name}: {_e(pairs)}")
     return index
 
 
@@ -123,26 +170,29 @@ def _matches(path: str, pattern: str) -> bool:
     return path == full or path.startswith(full.rstrip("/") + "/")
 
 
-def _best_label(rec: FileRecord) -> str | None:
-    return rec.best.quality.value if rec.best else None
+_best_label = best_label
 
 
 def _removed_text(rec: FileRecord) -> str | None:
     v = rec.removed_by
     if not v:
         return None
-    what = f"`{v.command}`" if v.command else v.source.value
     sess = (_session(v) or "?")[:8]
-    return f"removed by {what} in session {sess} at {_short(v.ts)}"
+    dest = f" → {rec.moved_to}" if rec.moved_to else ""
+    return f"removed by {what(v)}{dest} in session {sess} at {_short(v.ts)}"
 
 
 def _file_json(rec: FileRecord) -> dict[str, Any]:
-    rb = rec.removed_by
+    rb, sb = rec.removed_by, rec.stale_by
     return {
         "path": rec.path,
         "disk": rec.disk.value,
-        "best": _best_label(rec),
+        "best": rec.best.quality.value if rec.best else None,
         "best_source": rec.best.source.value if rec.best else None,
+        "stale": rec.stale_by is not None,
+        "stale_by": None
+        if sb is None
+        else {"source": sb.source.value, "ts": _iso(sb.ts), "command": sb.command},
         "last_touched": _iso(rec.last_touched),
         "sessions": rec.sessions,
         "versions": len(rec.versions),
@@ -162,6 +212,9 @@ def _select(index: Index, missing: bool, glob: str | None) -> list[FileRecord]:
 
 
 def _print_files(c: Ctx, recs: list[FileRecord], removed: bool) -> None:
+    if not recs:
+        c.err.print("no files match")
+        return
     t = Table(box=None, header_style="bold")
     t.add_column("path", overflow="fold")
     t.add_column("status")
@@ -172,24 +225,32 @@ def _print_files(c: Ctx, recs: list[FileRecord], removed: bool) -> None:
         t.add_column("removed", overflow="fold")
     for r in recs:
         row = [
-            escape(r.path),
+            _e(r.path),
             r.disk.value,
             _best_label(r) or "—",
             _short(r.last_touched),
-            (r.sessions[-1] if r.sessions else "—")[:8],
+            _e((r.sessions[-1] if r.sessions else "—")[:8]),
         ]
         if removed:
-            row.append(escape(_removed_text(r) or ""))
+            row.append(_e(_removed_text(r) or ""))
         t.add_row(*row)
     c.out.print(t)
-    c.err.print(f"{len(recs)} file(s)")
+    c.err.print(f"{len(recs)} file(s); {tz_label()}")
 
 
-JsonOpt = Annotated[bool, typer.Option("--json", help="Machine-readable output.")]
+JsonOpt = Annotated[bool, typer.Option("--json", metavar="", help="Machine-readable output.")]
 ProjectOpt = Annotated[Path | None, typer.Option("--project", help="Only files under this folder.")]
-SinceOpt = Annotated[str | None, typer.Option("--since", help="Touched at/after T.")]
-BeforeOpt = Annotated[str | None, typer.Option("--before", help="View logs as of T.")]
+SinceOpt = Annotated[
+    str | None, typer.Option("--since", metavar="T", help="Touched at/after T (see below).")
+]
+BeforeOpt = Annotated[
+    str | None, typer.Option("--before", metavar="T", help="View logs as of T (see below).")
+]
 GlobOpt = Annotated[str | None, typer.Option("--glob", help="Path or basename glob.")]
+
+
+def _flag(name: str, help: str) -> Any:
+    return typer.Option(name, metavar="", help=help)
 
 
 def _list(
@@ -220,10 +281,10 @@ def _list(
 # --- commands ----------------------------------------------------------------
 
 
-@app.command("list")
+@app.command("list", epilog=EPILOG)
 def list_cmd(
     ctx: typer.Context,
-    missing: Annotated[bool, typer.Option("--missing", help="Only files not on disk.")] = False,
+    missing: Annotated[bool, _flag("--missing", "Only files not on disk.")] = False,
     glob: GlobOpt = None,
     project: ProjectOpt = None,
     since: SinceOpt = None,
@@ -234,7 +295,7 @@ def list_cmd(
     _list(ctx, missing, glob, project, since, before, as_json, removed=False)
 
 
-@app.command("missing")
+@app.command("missing", epilog=EPILOG)
 def missing_cmd(
     ctx: typer.Context,
     glob: GlobOpt = None,
@@ -247,31 +308,51 @@ def missing_cmd(
     _list(ctx, True, glob, project, since, before, as_json, removed=True)
 
 
-app.command("deleted", hidden=True, help="Alias for missing.")(missing_cmd)
+app.command("deleted", help="Alias for missing.", epilog=EPILOG)(missing_cmd)
+
+
+def _lookup(index: Index, arg: str) -> tuple[list[FileRecord], bool]:
+    """(records, by_suffix): direct matches, else (non-glob only) a unique-suffix fallback."""
+    recs = [r for r in index.files.values() if _matches(r.path, arg)]
+    if recs or _has_glob(arg):
+        return recs, False
+    suffix = "/" + arg.lstrip("/")
+    return [r for r in index.files.values() if r.path.endswith(suffix)], True
+
+
+def _no_match(c: Ctx, arg: str) -> None:
+    hint = shlex.quote("*" + arg.rstrip("/").rsplit("/", 1)[-1])
+    c.err.print(f"unrm: no file in the logs matches {_e(arg)}; try: unrm list --glob {_e(hint)}")
+
+
+def _ambiguous(c: Ctx, arg: str, recs: list[FileRecord]) -> None:
+    c.err.print(f"unrm: {len(recs)} files match {_e(arg)}; be more specific:")
+    for r in sorted(recs, key=lambda r: r.path)[:20]:
+        c.err.print(f"  {_e(r.path)}")
 
 
 def _find_one(c: Ctx, index: Index, path: str) -> FileRecord:
-    recs = [r for r in index.files.values() if _matches(r.path, path)]
-    if not recs and not _has_glob(path):
-        recs = [r for r in index.files.values() if r.path.endswith("/" + path.lstrip("/"))]
+    recs, _ = _lookup(index, path)
     exact = [r for r in recs if r.path in (path, os.path.abspath(path))]
     if len(exact) == 1 or len(recs) == 1:
         return (exact or recs)[0]
     if not recs:
-        c.err.print(f"unrm: no file in the logs matches {escape(path)}")
+        _no_match(c, path)
     else:
-        c.err.print(f"unrm: {len(recs)} files match {escape(path)}; be more specific:")
-        for r in sorted(recs, key=lambda r: r.path)[:20]:
-            c.err.print(f"  {escape(r.path)}")
+        _ambiguous(c, path, recs)
     raise typer.Exit(NOTHING)
 
 
-@app.command("show")
+@app.command("show", epilog=EPILOG)
 def show_cmd(
     ctx: typer.Context,
     path: Annotated[str, typer.Argument(help="File path (or unique suffix).")],
-    at: Annotated[str | None, typer.Option("--at", help="Only versions at/before T.")] = None,
-    diff: Annotated[bool, typer.Option("--diff/--no-diff", help="Diffs between versions.")] = True,
+    at: Annotated[
+        str | None, typer.Option("--at", metavar="T", help="Only versions at/before T.")
+    ] = None,
+    diff: Annotated[
+        bool, typer.Option("--diff/--no-diff", metavar="", help="Diffs between versions.")
+    ] = True,
     as_json: JsonOpt = False,
 ) -> None:
     """Timeline of one file."""
@@ -308,20 +389,25 @@ def show_cmd(
         data["timeline"] = rows
         _emit_json(c, data)
         return
-    c.out.print(f"[bold]{escape(rec.path)}[/]  {rec.disk.value}  best: {_best_label(rec) or '—'}")
+    c.out.print(f"[bold]{_e(rec.path)}[/]  {rec.disk.value}  best: {_best_label(rec) or '—'}")
     if rec.removed_by:
-        c.out.print(escape(_removed_text(rec) or ""))
+        c.out.print(_e(_removed_text(rec) or ""))
+    if rec.stale_by:
+        c.out.print(f"[yellow]stale:[/] best is {_e(stale_note(rec) or '')}; later bytes unknown")
+    c.out.print(tz_label(), style="dim")
     t = Table(box=None, header_style="bold")
-    for col in ("ts", "source", "quality", "session", "note"):
+    for col in ("time", "source", "quality", "session", "note"):
         t.add_column(col, overflow="fold")
     for v, row in zip(versions, rows, strict=True):
         note = v.note or (v.command or "")
         if not v.confirmed:
             note = ("unconfirmed; " + note).strip("; ")
+        if v is rec.stale_by:
+            note = ("best is stale from here; " + note).strip("; ")
         mark = " *" if v is chosen else ""
         t.add_row(
-            _short(v.ts), v.source.value, v.quality.value + mark, (row["session"] or "—")[:8],
-            escape(note),
+            _short(v.ts), v.source.value, v.quality.value + mark, _e((row["session"] or "—")[:8]),
+            _e(note),
         )  # fmt: skip
     c.out.print(t)
     if chosen is not None:
@@ -330,7 +416,7 @@ def show_cmd(
         for v, row in zip(versions, rows, strict=True):
             if row["diff"]:
                 c.out.print(f"\n[bold]{_short(v.ts)} {v.source.value}[/]")
-                c.out.print(escape(row["diff"]), highlight=False)
+                c.out.print(escape(clean_text(row["diff"])), highlight=False)
 
 
 def _plan_json(plan: safety.RestorePlan, items: list[safety.PlannedWrite], dry: bool) -> Any:
@@ -355,16 +441,31 @@ def _plan_json(plan: safety.RestorePlan, items: list[safety.PlannedWrite], dry: 
     }
 
 
-def _print_plan(c: Ctx, plan: safety.RestorePlan, items: list[safety.PlannedWrite]) -> None:
-    c.out.print(f"output folder: {escape(str(plan.root))}")
+def _print_plan(
+    c: Ctx, plan: safety.RestorePlan, items: list[safety.PlannedWrite], dry: bool
+) -> None:
+    root = display_root(plan.root)
+    if dry:
+        tail = "" if os.path.isdir(plan.root) else "; this folder will not be created"
+        c.out.print(f"[bold]DRY RUN — nothing written{tail}[/]")
+        c.out.print(f"would write to: {_e(root)}")
+    else:
+        c.out.print(f"output folder: {_e(root)}")
     t = Table(box=None, header_style="bold")
     for col in ("path", "action", "target", "note"):
         t.add_column(col, overflow="fold")
     for i in items:
-        note = i.error or i.reason or ""
-        target = str(i.target) if i.action in safety.WRITES else ""
-        t.add_row(escape(i.version.path), i.action.value, escape(target), escape(note))
+        note = "; ".join(x for x in (i.error and f"error: {i.error}", i.reason) if x)
+        writes = i.action in safety.WRITES
+        target = display_root(i.target) if writes else ""
+        action = f"would {i.action.value}" if dry and writes else i.action.value
+        t.add_row(_e(i.version.path), action, _e(target), _e(note))
     c.out.print(t)
+    if not dry:
+        n = sum(1 for i in items if i.action in safety.WRITES and not i.error)
+        failed = sum(1 for i in items if i.error)
+        msg = f"wrote {n} file(s) to {_e(root)}; skipped {len(items) - n - failed}"
+        c.out.print(msg + (f"; failed {failed}" if failed else ""))
 
 
 def _stdin_is_tty() -> bool:
@@ -375,24 +476,53 @@ def _stdout_is_tty() -> bool:
     return sys.stdout.isatty()
 
 
-@app.command("restore")
+def _restore_select(
+    c: Ctx, index: Index, paths: list[str], project: Path | None
+) -> list[FileRecord]:
+    found: dict[str, FileRecord] = {}
+    for p in paths:
+        recs, by_suffix = _lookup(index, p)
+        if by_suffix and len(recs) > 1:
+            _ambiguous(c, p, recs)
+            raise typer.Exit(NOTHING)
+        if not recs:
+            _no_match(c, p)
+        found.update((r.path, r) for r in recs)
+    if project is not None:
+        pre = os.path.abspath(project).replace(os.sep, "/").rstrip("/") + "/"
+        found = {k: r for k, r in found.items() if k.startswith(pre)}
+    return sorted(found.values(), key=lambda r: r.path)
+
+
+def _no_version_item(r: FileRecord, at: datetime, root: Path) -> safety.PlannedWrite:
+    first = next((v.ts for v in r.versions if v.ts), None)
+    reason = f"no version at or before {_short(at)} (first seen {_short(first)})"
+    return safety.PlannedWrite(r.versions[0], root, safety.Action.SKIP_NO_CONTENT, False, reason)
+
+
+@app.command("restore", epilog=RESTORE_EPILOG + "\n\n" + EPILOG)
 def restore_cmd(
     ctx: typer.Context,
-    paths: Annotated[list[str], typer.Argument(help="Paths, folders or globs.")],
-    at: Annotated[str | None, typer.Option("--at", help="Restore the state at T.")] = None,
+    paths: Annotated[
+        list[str], typer.Argument(help="Paths, folders, globs, or a unique path suffix.")
+    ],
+    at: Annotated[
+        str | None, typer.Option("--at", metavar="T", help="Restore the state at T.")
+    ] = None,
     to: Annotated[Path | None, typer.Option("--to", help="Output folder.")] = None,
     in_place: Annotated[
-        bool, typer.Option("--in-place", help="Recreate missing files at their paths.")
+        bool, _flag("--in-place", "Recreate missing files at their original paths.")
     ] = False,
     project: Annotated[
-        Path | None, typer.Option("--project", help="Required with --in-place.")
+        Path | None,
+        typer.Option("--project", help="Only files under this folder; required with --in-place."),
     ] = None,
-    dry_run: Annotated[bool, typer.Option("--dry-run", help="Show the plan only.")] = False,
+    dry_run: Annotated[bool, _flag("--dry-run", "Show the plan only; write nothing.")] = False,
     force: Annotated[
-        bool, typer.Option("--force", help="Allow overwrites (asks per file).")
+        bool, _flag("--force", "Allow overwriting existing files (asks per file, keeps a backup).")
     ] = False,
     yes_partial: Annotated[
-        bool, typer.Option("--yes-partial", help="Also write partial rebuilds.")
+        bool, _flag("--yes-partial", "Also write partial rebuilds (as <name>.unrm-partial).")
     ] = False,
     as_json: JsonOpt = False,
 ) -> None:
@@ -406,22 +536,32 @@ def restore_cmd(
         c.err.print("unrm: --force needs an interactive terminal to confirm each overwrite")
         raise typer.Exit(REFUSED)
     at_dt = parse_time(at)
-    index = _scan(c)
-    recs = sorted(
-        {r.path: r for r in index.files.values() if any(_matches(r.path, p) for p in paths)}
-        .values(),
-        key=lambda r: r.path,
-    )  # fmt: skip
+    recs = _restore_select(c, _scan(c), paths, project)
     if not recs:
-        c.err.print("unrm: nothing in the logs matches")
+        if project is not None:
+            c.err.print(f"unrm: nothing matches under --project {_e(project)}")
         raise typer.Exit(NOTHING)
     versions: list[Version] = []
+    stale: dict[str, str] = {}
+    no_version: list[FileRecord] = []
     for r in recs:
         v = api.version_at(r, at_dt)
-        if v is None:  # keep it in the plan so the user sees why
-            v = r.versions[-1] if r.versions else None
-        if v is not None:
-            versions.append(safety.with_content(r, v))
+        if v is None:  # keep it in the plan so the user sees why, but never a later version
+            before = [x for x in r.versions if at_dt is None or (x.ts and x.ts <= at_dt)]
+            if not before:
+                if at_dt is not None and r.versions:
+                    no_version.append(r)
+                continue
+            v = before[-1]
+        elif (
+            v is r.best
+            and r.stale_by
+            and (at_dt is None or r.stale_by.ts is None or r.stale_by.ts <= at_dt)
+        ):
+            # shortcut: only the engine's stale_by (relative to best) is known; an --at pick
+            # older than best is not checked for unknown changes in between
+            stale[r.path] = stale_note(r) or ""
+        versions.append(safety.with_content(r, v))
     try:
         plan = safety.plan_restore(
             versions,
@@ -432,31 +572,32 @@ def restore_cmd(
             force=force,
         )
     except FileExistsError as e:
-        c.err.print(f"unrm: {escape(str(e))}")
+        c.err.print(f"unrm: {_e(e)}")
         raise typer.Exit(REFUSED) from None
+    if at_dt is not None and no_version:
+        plan.items += [_no_version_item(r, at_dt, plan.root) for r in no_version]
+        plan.items.sort(key=lambda i: i.version.path)
     if not yes_partial:
-        plan.items = [
-            safety.PlannedWrite(
-                i.version, i.target, safety.Action.SKIP_NO_CONTENT, True,
-                "partial rebuild; pass --yes-partial to write it",
-            )
-            if i.partial and i.action in safety.WRITES
-            else i
-            for i in plan.items
-        ]  # fmt: skip
+        plan.items = safety.skip_partials(plan.items)
+    plan.items = [
+        replace(i, reason="; ".join(x for x in (i.reason, stale[i.version.path]) if x))
+        if i.version.path in stale and i.action in safety.WRITES
+        else i
+        for i in plan.items
+    ]
     items = plan.items
     if not dry_run:
         items = safety.apply_plan(plan, confirm=_make_confirm(c))
     if c.json or as_json:
         _emit_json(c, _plan_json(plan, items, dry_run))
     else:
-        _print_plan(c, plan, items)
+        _print_plan(c, plan, items, dry_run)
     raise typer.Exit(_restore_code(items))
 
 
 def _restore_code(items: list[safety.PlannedWrite]) -> int:
     done = [i for i in items if i.action in safety.WRITES and not i.error]
-    refused = {safety.Action.SKIP_UNSAFE, safety.Action.SKIP_CLAUDE_DIR, safety.Action.SKIP_EXISTS}
+    refused = {safety.Action.SKIP_UNSAFE, safety.Action.SKIP_CLAUDE_DIR}
     if any(i.error for i in items) or (not done and any(i.action in refused for i in items)):
         return REFUSED
     if not done:
@@ -475,7 +616,7 @@ def _make_confirm(c: Ctx) -> Any:
         if not _stdin_is_tty():
             return False
         ans = typer.prompt(
-            f"overwrite {item.target}? (a .unrm-bak copy is kept) [y/N/a]",
+            f"overwrite {clean(str(item.target))}? (a .unrm-bak copy is kept) [y/N/a]",
             default="n",
             show_default=False,
             err=True,
@@ -492,7 +633,8 @@ def _make_confirm(c: Ctx) -> Any:
 def verify_cmd(ctx: typer.Context, as_json: JsonOpt = False) -> None:
     """Compare rebuilt bytes against files still on disk."""
     c = _get(ctx)
-    rep = api.verify(_scan(c))
+    index = _scan(c)
+    rep = api.verify(index)
     if c.json or as_json:
         _emit_json(
             c,
@@ -508,19 +650,32 @@ def verify_cmd(ctx: typer.Context, as_json: JsonOpt = False) -> None:
                 ],
             },
         )
+        return
+    if rep.checked == 0:
+        n = sum(1 for r in index.files.values() if r.disk != DiskStatus.MATCH)
+        c.out.print(f"nothing to verify ({n} files missing/changed)")
     else:
         c.out.print(f"exact match: {rep.exact}/{rep.checked} ({rep.percent:.1f}%)")
-        for src, (e, n) in sorted(rep.by_source.items()):
-            c.out.print(f"  {escape(src)}: {e}/{n}")
-        if rep.stale_match:
-            c.out.print(f"newest unknown but disk still equals last exact: {rep.stale_match}")
-        if rep.skipped:
-            c.out.print("skipped: " + escape(", ".join(f"{k}={n}" for k, n in rep.skipped.items())))
-        for i in rep.items:
-            if not i.match:
-                c.out.print(f"  mismatch {escape(i.path)}: {escape(i.reason or '')}")
-    if rep.checked == 0:
-        raise typer.Exit(NOTHING)
+    for src, (e, n) in sorted(rep.by_source.items()):
+        c.out.print(f"  {_e(src)}: {e}/{n}")
+    if rep.stale_match:
+        c.out.print(
+            f"still equal to the last exact version though later changes are unknown: "
+            f"{rep.stale_match}"
+        )
+    if rep.skipped:
+        c.out.print("skipped: " + _e(", ".join(f"{k}={n}" for k, n in rep.skipped.items())))
+    for i in rep.items:
+        if not i.match:
+            c.out.print(
+                f"  {_e(i.path)}: differs from disk (may be later edits): {_e(i.reason or '')}"
+            )
+
+
+def _retention(days: int | None, is_default: bool) -> str:
+    if days is None or is_default:
+        return f"{days or 30} days (Claude Code default; older sessions are deleted)"
+    return f"{days} days (cleanupPeriodDays in settings.json)"
 
 
 @app.command("doctor")
@@ -550,14 +705,25 @@ def doctor_cmd(ctx: typer.Context, as_json: JsonOpt = False) -> None:
     if c.json or as_json:
         _emit_json(c, data)
         return
-    for k, v in data.items():
-        if k == "warnings":
-            continue
-        if isinstance(v, dict):
-            v = ", ".join(f"{a} ({n})" for a, n in v.items()) or "—"
-        c.out.print(f"{k.replace('_', ' ')}: {escape(str(v if v is not None else '—'))}")
+    yn = {True: "yes", False: "no"}
+    versions = ", ".join(f"{a} ({n})" for a, n in r.cc_versions.items()) or "—"
+    lines = [
+        ("claude dir", display_root(r.claude_dir)),
+        ("projects folder", yn[r.projects_dir_exists]),
+        ("file-history folder", yn[r.file_history_exists]),
+        ("sessions", r.sessions),
+        ("transcripts", r.transcripts),
+        ("oldest log", _short(r.oldest)),
+        ("newest log", _short(r.newest)),
+        ("Claude Code versions", versions),
+        ("log retention", _retention(r.cleanup_period_days, r.cleanup_is_default)),
+        ("missing file-history backups", r.file_history_missing_backups),
+    ]
+    for k, v in lines:
+        c.out.print(f"{k}: {_e(v)}")
+    c.out.print(tz_label(), style="dim")
     for w in r.warnings:
-        c.out.print(f"[yellow]warning:[/] {escape(w)}")
+        c.out.print(f"[yellow]warning:[/] {_e(w)}")
 
 
 @app.callback(invoke_without_command=True)
@@ -571,9 +737,17 @@ def root(
     ] = Path("~/.claude"),
     as_json: JsonOpt = False,
     verbose: Annotated[
-        int, typer.Option("-v", "--verbose", count=True, help="Show skip/unknown counts.")
+        int,
+        typer.Option(
+            "-v",
+            "--verbose",
+            count=True,
+            metavar="",
+            show_default=False,
+            help="Show skip/unknown counts (repeatable).",
+        ),
     ] = 0,
-    no_color: Annotated[bool, typer.Option("--no-color", help="Plain output.")] = False,
+    no_color: Annotated[bool, _flag("--no-color", "Plain output.")] = False,
 ) -> None:
     color = None if not no_color else False
     c = Ctx(

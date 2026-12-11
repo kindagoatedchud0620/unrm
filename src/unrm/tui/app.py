@@ -15,6 +15,7 @@ from textual.widgets import DataTable, Footer, Input, Label, ProgressBar, Static
 from textual.worker import Worker, WorkerCancelled, WorkerState, get_current_worker
 
 from unrm.cli import safety
+from unrm.cli.text import best_label, clean, clean_text, display_root, local_ts, stale_note
 from unrm.engine import api
 from unrm.engine.api import DiskStatus, FileRecord, Index, Version
 
@@ -36,11 +37,12 @@ unrm keys
 
 Search is a case-insensitive substring; a query with * or ? is a glob.
 Restores always go to a fresh ./unrm-restored/<timestamp>/ folder.
+Partial rebuilds are skipped unless you press p in the restore dialog.
+"exact (stale)" = later changes are unknown; the restore gives the older bytes.
+Times are local.
 """
 
-
-def _ts(v: object) -> str:
-    return v.strftime("%Y-%m-%d %H:%M") if v else "—"  # type: ignore[attr-defined]
+_ts = local_ts
 
 
 def matches(path: str, query: str) -> bool:
@@ -62,7 +64,7 @@ def diff_text(diff: str) -> Text:
             style = "red"
         elif line.startswith("@@"):
             style = "cyan"
-        out.append(line + "\n", style=style)
+        out.append(clean_text(line) + "\n", style=style)
     return out
 
 
@@ -78,22 +80,42 @@ class RestoreScreen(ModalScreen[None]):
 
     BINDINGS = [
         Binding("y", "confirm", "Confirm"),
+        Binding("p", "partials", "Include partials"),
         Binding("escape,n,q", "dismiss", "Close"),
     ]
 
-    def __init__(self, plan: safety.RestorePlan) -> None:
+    def __init__(self, plan: safety.RestorePlan, notes: dict[str, str] | None = None) -> None:
         super().__init__()
         self.plan = plan
+        self.notes = notes or {}  # path -> extra note (stale)
+        self.original = list(plan.items)
+        self.partials = sum(1 for i in plan.items if i.partial and i.action in safety.WRITES)
+        self.plan.items = safety.skip_partials(plan.items)
         self.results: list[safety.PlannedWrite] | None = None
+
+    def _hint(self) -> str:
+        p = ""
+        if self.partials and self.plan.items != self.original:
+            p = f"   p: also write {self.partials} partial rebuild(s) as .unrm-partial"
+        return "y: write these files   n/Esc: cancel" + p
 
     def compose(self) -> ComposeResult:
         with Vertical(id="restore"):
-            yield Label(f"Restore plan → {self.plan.root}", id="restore-title")
+            root = clean(display_root(self.plan.root))
+            yield Label(Text(f"Restore plan → {root}"), id="restore-title")
             yield DataTable(id="plan", cursor_type="row")
-            yield Label("y: write these files   n/Esc: cancel", id="restore-hint")
+            yield Label(self._hint(), id="restore-hint")
 
     def on_mount(self) -> None:
         self._fill(self.plan.items, with_error=False)
+
+    def action_partials(self) -> None:
+        """Second, explicit confirmation for partial rebuilds."""
+        if self.results is not None or not self.partials:
+            return
+        self.plan.items = list(self.original)
+        self._fill(self.plan.items, with_error=False)
+        self.query_one("#restore-hint", Label).update(self._hint())
 
     def _fill(self, items: list[safety.PlannedWrite], with_error: bool) -> None:
         t = self.query_one("#plan", DataTable)
@@ -101,10 +123,11 @@ class RestoreScreen(ModalScreen[None]):
         cols = ["target", "action", "reason"] + (["result"] if with_error else [])
         t.add_columns(*cols)
         for it in items:
-            row = [str(it.target), it.action.value, it.reason or ""]
+            reason = "; ".join(x for x in (it.reason, self.notes.get(it.version.path)) if x)
+            row = [clean(display_root(it.target)), it.action.value, clean(reason)]
             if with_error:
-                row.append(f"error: {it.error}" if it.error else "ok")
-            t.add_row(*row)
+                row.append(f"error: {clean(it.error)}" if it.error else "ok")
+            t.add_row(*(Text(c) for c in row))
         t.focus()
 
     def action_confirm(self) -> None:
@@ -114,8 +137,11 @@ class RestoreScreen(ModalScreen[None]):
         self.results = safety.apply_plan(self.plan, confirm=lambda _: False)
         self._fill(self.results, with_error=True)
         errs = sum(1 for r in self.results if r.error)
+        ok = sum(1 for r in self.results if r.action in safety.WRITES and not r.error)
+        skipped = len(self.results) - ok - errs
+        root = clean(display_root(self.plan.root))
         self.query_one("#restore-title", Label).update(
-            f"Done → {self.plan.root}  ({len(self.results) - errs} ok, {errs} errors)"
+            Text(f"Done → {root}  ({ok} ok, {skipped} skipped, {errs} errors)")
         )
         self.query_one("#restore-hint", Label).update("Esc: close")
 
@@ -203,7 +229,9 @@ class UnrmApp(App[None]):
             self.query_one("#files", DataTable).focus()
         elif event.state == WorkerState.ERROR:
             self._poll.stop()
-            self.query_one("#status", Label).update(f"scan failed: {event.worker.error}")
+            self.query_one("#status", Label).update(
+                Text(clean(f"scan failed: {event.worker.error}"))
+            )
 
     # --- file list -----------------------------------------------------------
 
@@ -227,9 +255,11 @@ class UnrmApp(App[None]):
         t.clear()
         recs = self.visible_files()
         for r in recs:
-            best = r.best.quality.value if r.best else "—"
+            best = best_label(r) or "—"
             mark = "*" if r.path in self.marked else ""
-            t.add_row(mark, r.disk.value, best, _ts(r.last_touched), r.path, key=r.path)
+            t.add_row(
+                mark, r.disk.value, best, _ts(r.last_touched), Text(clean(r.path)), key=r.path
+            )
         total = len(self.index.files) if self.index else 0
         self.query_one("#status", Label).update(
             f"{len(recs)}/{total} files · filter: {self.filter} · marked: {len(self.marked)}"
@@ -269,8 +299,10 @@ class UnrmApp(App[None]):
             note = "; ".join(x for x in (v.note, *v.warnings) if x)
             if not v.confirmed:
                 note = "unconfirmed" + (f"; {note}" if note else "")
+            if v is rec.stale_by:
+                note = "best is stale from here" + (f"; {note}" if note else "")
             sid = v.origin.session_id[:8] if v.origin else ""
-            cells = [_ts(v.ts), v.source.value, v.quality.value, sid, note]
+            cells = [_ts(v.ts), v.source.value, v.quality.value, clean(sid), clean(note)]
             style = "dim" if not v.confirmed else ""
             t.add_row(*(Text(c, style=style) for c in cells), key=str(i))
 
@@ -281,7 +313,7 @@ class UnrmApp(App[None]):
         try:
             d = api.unified_diff(prev, vs[i])
         except Exception as e:  # engine bug must not kill the UI
-            d = f"(diff failed: {e})"
+            d = f"(diff failed: {e})"  # rendered through diff_text -> cleaned
         self.query_one("#diff", Static).update(diff_text(d) if d else Text("(no changes)"))
         self.query_one("#diff-scroll", VerticalScroll).scroll_home(animate=False)
 
@@ -330,9 +362,10 @@ class UnrmApp(App[None]):
         try:
             plan = safety.plan_restore(versions, claude_dir=self.claude_dir)
         except Exception as e:
-            self.notify(f"Could not plan restore: {e}", severity="error")
+            self.notify(clean(f"Could not plan restore: {e}"), severity="error", markup=False)
             return
-        self.push_screen(RestoreScreen(plan))
+        notes = {r.path: n for r in recs if (n := stale_note(r))}
+        self.push_screen(RestoreScreen(plan, notes))
 
     def action_help(self) -> None:
         self.push_screen(HelpScreen())
