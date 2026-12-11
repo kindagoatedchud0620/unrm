@@ -49,7 +49,7 @@ def test_list_json_keys(env) -> None:
     assert [f["path"] for f in files] == sorted(f["path"] for f in files)
     assert set(files[0]) == {
         "path", "disk", "best", "best_source", "last_touched", "sessions", "versions",
-        "binary", "removed_by", "moved_to",
+        "binary", "removed_by", "moved_to", "stale", "stale_by",
     }  # fmt: skip
 
 
@@ -173,7 +173,7 @@ def test_restore_unknown_only_is_nothing(env) -> None:
 def test_restore_partial_needs_flag(env) -> None:
     work, _ = env
     r = run("restore", "/proj/big.txt", "--json")
-    assert r.exit_code == 1 and "yes-partial" in js(r)["items"][0]["reason"]
+    assert r.exit_code == 1 and js(r)["items"][0]["action"] == "skip: partial (use --yes-partial)"
     r = run("restore", "/proj/big.txt", "--yes-partial", "--json", "--to", "out")
     assert r.exit_code == 4
     out = work / "out/proj/big.txt.unrm-partial"
@@ -196,7 +196,7 @@ def test_restore_in_place(env, tmp_path: Path) -> None:
     assert (proj / "new.txt").read_bytes() == b"new\n"
     assert (proj / "keep.txt").read_bytes() == b"mine"
     r = run("restore", p_keep, "--in-place", "--project", str(proj))
-    assert r.exit_code == 3  # only refusals
+    assert r.exit_code == 1  # exists only: nothing written, not a safety refusal
 
 
 def test_restore_force_without_tty_refused(env, tmp_path: Path) -> None:
@@ -218,7 +218,7 @@ def test_restore_force_with_tty_confirms(
     monkeypatch.setattr(cli, "_stdin_is_tty", lambda: True)
     args = ("restore", str(f), "--in-place", "--project", str(proj), "--force")
     r = run(*args, input="n\n")
-    assert r.exit_code == 3 and f.read_bytes() == b"old"
+    assert r.exit_code == 1 and f.read_bytes() == b"old"
     r = run(*args, input="y\n")
     assert r.exit_code == 0 and f.read_bytes() == b"new"
     assert [p.read_bytes() for p in proj.glob("f.txt.unrm-bak-*")] == [b"old"]
@@ -287,3 +287,183 @@ def test_parse_time() -> None:
     assert parse_time(None) is None
     with pytest.raises(typer.BadParameter):
         parse_time("yesterday-ish")
+
+
+# --- review fixes (fresh-eyes H/M/L, red-team RT-07/10) -------------------------------
+
+
+def _stale(eng: FakeEngine) -> str:
+    p = "/proj/s.txt"
+    good = ver(p, b"old\n")
+    sed = ver(
+        p, None, quality=api.Quality.UNKNOWN, source=api.Source.BASH_UNTRACKED, minutes=3,
+        command="sed -i s/a/b/ s.txt",
+    )  # fmt: skip
+    rec = record(p, [good, sed])
+    rec.stale_by = sed
+    eng.index.files[p] = rec
+    return p
+
+
+def test_dry_run_says_nothing_written(env) -> None:
+    work, _ = env
+    r = run("restore", "gone.py", "--dry-run")
+    assert r.exit_code == 0
+    first = r.stdout.splitlines()[0]
+    assert first == "DRY RUN — nothing written; this folder will not be created"
+    assert "would create" in r.stdout and "wrote" not in r.stdout
+    assert list(work.iterdir()) == []
+
+
+def test_real_restore_summary(env) -> None:
+    r = run("restore", "/proj/", "--to", "out")
+    assert r.exit_code == 0
+    last = r.stdout.strip().splitlines()[-1]
+    assert last.startswith("wrote 3 file(s) to ") and last.endswith("; skipped 2")
+    assert "would" not in r.stdout
+
+
+def test_stale_exact_marked_everywhere(env) -> None:
+    _, eng = env
+    p = _stale(eng)
+    f = next(f for f in js(run("list", "--json"))["files"] if f["path"] == p)
+    assert f["best"] == "exact" and f["stale"] is True
+    assert f["stale_by"]["source"] == "Bash (untracked write)"
+    assert f["stale_by"]["command"].startswith("sed -i")
+    assert "exact (stale)" in run("missing").stdout
+    out = run("show", p).stdout
+    assert "exact (stale)" in out and "stale:" in out
+    item = js(run("restore", p, "--dry-run", "--json"))["items"][0]
+    assert item["action"] == "create"
+    assert item["reason"].startswith("older than last change (`sed -i s/a/b/ s.txt` at ")
+    # not stale before the sed
+    other = js(run("list", "--json"))["files"]
+    assert not next(f for f in other if f["path"] == "/proj/README.md")["stale"]
+
+
+def test_restore_unique_suffix_and_hint(env) -> None:
+    r = run("restore", "src/gone.py", "--dry-run", "--json")
+    assert r.exit_code == 0 and [i["path"] for i in js(r)["items"]] == ["/proj/src/gone.py"]
+    r = run("restore", "nope.py")
+    assert r.exit_code == 1 and "unrm list --glob '*nope.py'" in r.stderr
+
+
+def test_restore_ambiguous_suffix(env) -> None:
+    _, eng = env
+    eng.index.files["/other/src/gone.py"] = record("/other/src/gone.py", [ver("/x", b"x")])
+    r = run("restore", "gone.py", "--dry-run")
+    assert r.exit_code == 1 and "2 files match" in r.stderr
+
+
+def test_restore_at_before_first_version(env) -> None:
+    r = run("restore", "removed.txt", "--at", "2020-01-01", "--dry-run", "--json")
+    assert r.exit_code == 1
+    (item,) = js(r)["items"]
+    assert item["action"] == "skip: nothing rebuildable"
+    assert item["reason"].startswith("no version at or before 2020-01-01 00:00:00 (first seen ")
+    assert item["quality"] == "exact"  # first-seen version, never the later rm
+
+
+def test_no_bytes_grammar(env) -> None:
+    item = js(run("restore", "/proj/odd.sh", "--json"))["items"][0]
+    assert item["reason"] == "no bytes (unknown version)"
+
+
+def test_restore_project_filters(env, tmp_path: Path) -> None:
+    r = run("restore", "/proj/", "--project", "/proj/src", "--dry-run", "--json")
+    assert {i["path"] for i in js(r)["items"]} == {"/proj/src/gone.py", "/proj/src/removed.txt"}
+    r = run("restore", "/proj/README.md", "--project", "/proj/src", "--dry-run")
+    assert r.exit_code == 1 and "--project" in r.stderr
+
+
+def test_show_seconds_and_tz(env) -> None:
+    out = run("show", "gone.py").stdout
+    assert ":00:00" in out or ":05:00" in out  # HH:MM:SS
+    assert "times are local (" in out
+
+
+def test_verify_nothing_to_check(env, monkeypatch: pytest.MonkeyPatch) -> None:
+    from collections import Counter
+
+    monkeypatch.setattr(api, "verify", lambda index: api.VerifyReport(0, 0, Counter(), []))
+    r = run("verify")
+    assert r.exit_code == 0 and "nothing to verify (4 files missing/changed)" in r.stdout
+
+
+def test_verify_mismatch_wording(env) -> None:
+    out = run("verify").stdout
+    assert "differs from disk (may be later edits)" in out
+
+
+def test_help_epilog_and_metavars(env) -> None:
+    out = run("--help").stdout
+    for s in ("ISO-8601", "Exit codes", "default 30 days", "TUI", "deleted"):
+        assert s in out, s
+    assert "<int>" not in out and "--json                <bool>" not in out
+    out = run("restore", "--help").stdout
+    assert "mirrors" in out and ".unrm-bak" in out and "--project" in out
+
+
+def test_moved_to_shown(env) -> None:
+    _, eng = env
+    p = "/proj/a.txt"
+    mv = ver(p, None, quality=api.Quality.ABSENT, source=api.Source.BASH_MV, command="mv a b")
+    rec = record(p, [ver(p, b"a"), mv])
+    rec.removed_by, rec.moved_to = mv, "/proj/b.txt"
+    eng.index.files[p] = rec
+    assert "`mv a b` → /proj/b.txt" in run("missing").stdout
+
+
+def test_empty_list_says_so(env) -> None:
+    r = run("list", "--glob", "*.nope")
+    assert r.exit_code == 1 and "no files match" in r.stderr and "path" not in r.stdout
+
+
+def test_claude_dir_hint(tmp_path: Path, env) -> None:
+    r = run("--claude-dir", str(tmp_path / "nope"), "list")
+    assert "UNRM_CLAUDE_DIR" in r.stderr
+
+
+def test_doctor_retention_line(env) -> None:
+    out = run("doctor").stdout
+    assert "log retention: 30 days (Claude Code default" in out and "times are local" in out
+
+
+def test_display_root_private_alias() -> None:
+    from unrm.cli.text import display_root
+
+    if sys.platform == "darwin":
+        assert display_root("/private/tmp/x") == "/tmp/x"
+    assert display_root("/home/a") == "/home/a"
+
+
+EVIL = [
+    "/x/\x1b[31mred\x1b[0m.txt",
+    "/x/‮gnp.exe",
+    "/x/\x1b]52;c;aGk=\x07clip",
+    "/x/[bold]markup[/bold]\x9b.txt",
+]
+
+
+@pytest.mark.parametrize("cmd", [["list"], ["missing"], ["restore", "/x/", "--dry-run"]])
+def test_terminal_output_has_no_control_chars(env, cmd: list[str]) -> None:
+    _, eng = env
+    for p in EVIL:
+        eng.index.files[p] = record(p, [ver(p, b"z", command="\x1b[2Jcmd")])
+    r = run(*cmd)
+    out = r.stdout + r.stderr
+    for bad in ("\x1b", "‮", "\x07", "\x9b"):
+        assert bad not in out
+    assert "\\x1b" in out and "\\u202e" in out
+    assert "[bold]markup[/bold]" in out  # Rich markup in a path is shown, not applied
+    if cmd[0] == "list":
+        j = run("list", "--json").stdout
+        assert "‮" not in j and "\\u202e" in j and "\\u001b" in j
+
+
+def test_show_escapes_path_note_and_diff(env) -> None:
+    _, eng = env
+    p = "/x/\x1b]0;title\x07.py"
+    eng.index.files[p] = record(p, [ver(p, b"a\n"), ver(p, b"\x1b[31mb\n", minutes=1)])
+    out = run("show", p).stdout
+    assert "\x1b" not in out and "\x07" not in out and "\\x1b" in out
