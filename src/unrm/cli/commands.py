@@ -500,6 +500,7 @@ def verify_cmd(ctx: typer.Context, as_json: JsonOpt = False) -> None:
                 "checked": rep.checked,
                 "exact": rep.exact,
                 "percent": round(rep.percent, 2),
+                "stale_match": rep.stale_match,
                 "skipped": dict(rep.skipped),
                 "by_source": {k: {"exact": e, "checked": n} for k, (e, n) in rep.by_source.items()},
                 "mismatches": [
@@ -511,6 +512,8 @@ def verify_cmd(ctx: typer.Context, as_json: JsonOpt = False) -> None:
         c.out.print(f"exact match: {rep.exact}/{rep.checked} ({rep.percent:.1f}%)")
         for src, (e, n) in sorted(rep.by_source.items()):
             c.out.print(f"  {escape(src)}: {e}/{n}")
+        if rep.stale_match:
+            c.out.print(f"newest unknown but disk still equals last exact: {rep.stale_match}")
         if rep.skipped:
             c.out.print("skipped: " + escape(", ".join(f"{k}={n}" for k, n in rep.skipped.items())))
         for i in rep.items:
@@ -524,7 +527,12 @@ def verify_cmd(ctx: typer.Context, as_json: JsonOpt = False) -> None:
 def doctor_cmd(ctx: typer.Context, as_json: JsonOpt = False) -> None:
     """Where the logs are, how far back they go, and what may limit recovery."""
     c = _get(ctx)
-    r = api.doctor(c.claude_dir)
+    if c.verbose and (c.claude_dir / "projects").is_dir():
+        from unrm.engine import core  # private path: reuse the -v scan instead of scanning twice
+
+        r = core.doctor(c.claude_dir, index=_scan(c))
+    else:
+        r = api.doctor(c.claude_dir)
     data = {
         "claude_dir": str(r.claude_dir),
         "projects_dir_exists": r.projects_dir_exists,
@@ -539,8 +547,6 @@ def doctor_cmd(ctx: typer.Context, as_json: JsonOpt = False) -> None:
         "file_history_missing_backups": r.file_history_missing_backups,
         "warnings": r.warnings,
     }
-    if c.verbose and r.projects_dir_exists:
-        _scan(c)
     if c.json or as_json:
         _emit_json(c, data)
         return
