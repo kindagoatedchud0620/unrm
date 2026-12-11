@@ -12,7 +12,6 @@ from __future__ import annotations
 import os
 import posixpath
 import re
-import shlex
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -146,15 +145,39 @@ def _cut_heredocs(command: str) -> tuple[str, list[tuple[bool, str]]]:
     return "\n".join(out), docs
 
 
+_WORD = re.compile(
+    r"""(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^ \t\r\n'"\\;&|<>()]+)+|[;&|<>()\n]+|[ \t\r]+|(.)""",
+    re.S,
+)
+_PIECE = re.compile(r"""'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^'"\\]+""", re.S)
+_DQ_ESC = re.compile(r"""\\([\\"$`\n])""")
+
+
+def _unquote(word: str) -> str:
+    out = []
+    for p in _PIECE.findall(word):
+        if p[0] == "'":
+            out.append(p[1:-1])
+        elif p[0] == '"':
+            out.append(_DQ_ESC.sub(lambda m: "" if m.group(1) == "\n" else m.group(1), p[1:-1]))
+        elif p[0] == "\\":
+            out.append("" if p[1:] == "\n" else p[1:])
+        else:
+            out.append(p)
+    return "".join(out)
+
+
 def _tokens(script: str) -> list[str] | None:
-    lex = shlex.shlex(_FD.sub(" ", script), posix=True, punctuation_chars="();<>|&\n")
-    lex.whitespace = " \t\r"
-    lex.whitespace_split = True
-    lex.commenters = ""
-    try:
-        return list(lex)
-    except ValueError:  # unbalanced quotes
-        return None
+    """POSIX-style words and operator runs (;&|<>() and newline). None on unbalanced quotes."""
+    out: list[str] = []
+    for m in _WORD.finditer(_FD.sub(" ", script)):
+        if m.group(1) is not None:
+            return None
+        tok = m.group(0)
+        if tok[0] in " \t\r":
+            continue
+        out.append(tok if tok[0] in ";&|<>()\n" else _unquote(tok))
+    return out
 
 
 def _is_punct(tok: str) -> bool:

@@ -18,17 +18,13 @@ from unrm.engine.api import Origin, ScanStats, Source
 from unrm.engine.paths import canon
 from unrm.engine.replay import Ev
 
-# A line is decoded only if it holds one of these (everything else is "seen, not needed").
-NEEDLES = (
-    b'"tool_use"',
-    b"toolUseResult",
-    b'"tool_result"',
-    b"file-history-",
-    b"edited_text_file",
-    b"staleReadFileStateHint",
-    b'"filePath"',
-    b'"file_path"',
-)
+# A line is decoded only if wanted() says so; everything else is "seen, not needed".
+# Tool results always carry a "tool_result" block (toolUseResult, staleReadFileStateHint and
+# bashEditDiff ride on those lines). Record types sit at the start of the line, and the
+# edited_text_file attachment type within its first few hundred bytes.
+FILE_PATH_KEYS = (b'"filePath"', b'"file_path"')
+
+
 KNOWN_TYPES = frozenset(
     [
         "assistant",
@@ -68,6 +64,18 @@ _PREFIX = re.compile(r"^\s*(\d+)(?:\t|→)(.*)$", re.S)
 _REMINDER = re.compile(r"\n*<system-reminder>.*?</system-reminder>\s*\Z", re.S)
 _HINT_PATH = re.compile(r"(?:[A-Za-z]:)?[\w.~+@%-]*/[\w./~+@%-]+")
 _MISSING = object()
+
+
+def _unknown_with_path(line: bytes) -> bool:
+    """A record type we don't know that names a file: decode it so unknown_shapes counts it."""
+    if not line.startswith(b'{"type":"'):
+        return False
+    end = line.find(b'"', 9)
+    return (
+        end > 0
+        and line[9:end].decode("utf-8", "replace") not in KNOWN_TYPES
+        and any(k in line for k in FILE_PATH_KEYS)
+    )
 
 
 def parse_ts(v: Any) -> datetime | None:
@@ -144,12 +152,16 @@ class Scanner:
         with open(path, "rb") as f:
             for lineno, line in enumerate(f, 1):
                 st.lines += 1
-                if b'"type":"api-request' in line[:64]:
+                head = line[:64]
+                if b'"type":"api-request' in head:
                     continue
-                for n in NEEDLES:
-                    if n in line:
-                        break
-                else:
+                if not (
+                    b'"tool_use"' in line
+                    or b'"tool_result"' in line
+                    or b'"type":"file-history-' in head
+                    or b'"edited_text_file"' in line[:1024]
+                    or _unknown_with_path(line)
+                ):
                     continue
                 try:
                     rec = loads(line)
