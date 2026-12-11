@@ -156,7 +156,7 @@ class Tree:
         """best_quality: exact|partial|None. disk: match|changed|missing|None (None = don't check).
 
         removed_by is a Source value ("Bash rm", "Bash mv"). Extra keys used by scenarios:
-        last_quality, last_source, last_confirmed, known_lines, binary, moved_to, hostile,
+        last_quality, last_source, last_confirmed, known_lines, binary, moved_to, stale_by, hostile,
         unverified_shape, note.
         """
         self.expected[canon(path)] = {

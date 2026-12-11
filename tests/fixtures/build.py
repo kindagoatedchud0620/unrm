@@ -323,7 +323,9 @@ def bash_rm(t: Tree) -> None:
     s.write("b.py", "b\n")
     s.bash("rm a.py", effects={"a.py": None})
     s.bash("rm -f b.py", name="bash", effects={"b.py": None})  # lowercase tool name
-    t.expect(s.abs("a.py"), "exact", content="a\n", disk="missing", removed_by="Bash rm")
+    t.expect(
+        s.abs("a.py"), "exact", content="a\n", disk="missing", removed_by="Bash rm", stale_by=None
+    )
     t.expect(s.abs("b.py"), "exact", content="b\n", disk="missing", removed_by="Bash rm")
 
 
@@ -397,7 +399,64 @@ def bash_sed_i(t: Tree) -> None:
     s.write("s.txt", "foo\n")
     s.bash("sed -i '' 's/foo/bar/' s.txt", effects={"s.txt": "bar\n"})
     t.disk_file(s.abs("s.txt"), "bar\n")
-    t.expect(s.abs("s.txt"), "exact", content="foo\n", disk="changed", last_quality="unknown")
+    t.expect(
+        s.abs("s.txt"),
+        "exact",
+        content="foo\n",
+        disk="changed",
+        last_quality="unknown",
+        stale_by="Bash (untracked write)",
+    )
+
+
+@scenario
+def stale_then_rewritten(t: Tree) -> None:
+    s = t.session()
+    s.write("r.txt", "one\n")
+    s.bash("sed -i '' 's/one/two/' r.txt", effects={"r.txt": "two\n"})
+    s.write("r.txt", "three\n")  # a later exact state clears staleness
+    s.write("k.txt", "keep\n")
+    s.bash("rm k.txt", effects={"k.txt": None})  # removal is not staleness
+    t.expect(s.abs("r.txt"), "exact", content="three\n", disk="missing", stale_by=None)
+    t.expect(
+        s.abs("k.txt"),
+        "exact",
+        content="keep\n",
+        disk="missing",
+        removed_by="Bash rm",
+        stale_by=None,
+    )
+
+
+@scenario
+def bash_var_operand(t: Tree) -> None:
+    s = t.session()
+    s.write("v.txt", "a\n")
+    s.write("w.txt", "b\n")
+    s.bash("F=v.txt; sed -i '' 's/a/b/' \"$F\"", effects={"v.txt": "b\n"})
+    s.bash("export G=w.txt && rm ${G}", effects={"w.txt": None})
+    t.expect(s.abs("v.txt"), "exact", content="a\n", disk="missing", last_quality="unknown")
+    t.expect(s.abs("w.txt"), "exact", content="b\n", disk="missing", removed_by="Bash rm")
+
+
+@scenario
+def bash_git_merge(t: Tree) -> None:
+    s = t.session()
+    s.write("m.py", "m\n")
+    s.write("pkg/n.py", "n\n")
+    s.bash("git merge --no-ff feature")
+    for f, c in (("m.py", "m\n"), ("pkg/n.py", "n\n")):
+        t.expect(s.abs(f), "exact", content=c, disk="missing", last_quality="unknown")
+
+
+@scenario
+def bash_package_manager(t: Tree) -> None:
+    s = t.session()
+    s.write("package.json", "{}\n")
+    s.write("other.json", "{}\n")
+    s.bash("npm install left-pad")
+    t.expect(s.abs("package.json"), "exact", content="{}\n", disk="missing", last_quality="unknown")
+    t.expect(s.abs("other.json"), "exact", content="{}\n", disk="missing", last_quality="exact")
 
 
 @scenario

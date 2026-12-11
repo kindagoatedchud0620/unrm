@@ -108,3 +108,38 @@ def test_version_at_and_diff(tmp_path: Path) -> None:
     d = api.unified_diff(first, last)
     assert "-a = 1" in d and "+a = 10" in d and "+b = 20" in d
     assert api.unified_diff(None, first).count("+") >= 2
+
+
+def test_verify_stale_match(tmp_path: Path) -> None:
+    t = build("bash_sed_i", tmp_path / "s")
+    disk = Path(next(iter(api.scan(t.claude).files)))
+    assert api.verify(api.scan(t.claude)).stale_match == 0  # disk differs from best
+    disk.write_text("foo\n")  # the untracked command did not really change it
+    rep = api.verify(api.scan(t.claude))
+    assert rep.stale_match == 1 and rep.checked == 0 and rep.percent == 0.0
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no FIFOs here")
+def test_disk_status_never_opens_special_files(tmp_path: Path) -> None:
+    t = build("write_update", tmp_path / "w")
+    p = t.disk / "proj" / "a.py"
+    p.unlink()
+    os.mkfifo(p)  # opening this for reading would block forever
+    idx = api.scan(t.claude)
+    rec = idx.files[next(iter(idx.files))]
+    assert rec.disk is api.DiskStatus.CHANGED
+    rep = api.verify(idx)
+    assert rep.checked == 0
+    p.unlink()
+    p.symlink_to(tmp_path)  # symlink to a dir: not followed into a read
+    assert api.scan(t.claude).files[rec.path].disk is api.DiskStatus.CHANGED
+
+
+def test_doctor_reuses_index(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from unrm.engine import core
+
+    t = build("file_history", tmp_path / "fh")
+    idx = api.scan(t.claude)
+    monkeypatch.setattr(core, "scan", lambda *a, **k: pytest.fail("scanned twice"))
+    rep = core.doctor(t.claude, index=idx)
+    assert rep.sessions == 1 and rep.file_history_missing_backups == 1

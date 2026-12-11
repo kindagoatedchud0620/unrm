@@ -6,6 +6,7 @@ import difflib
 import hashlib
 import heapq
 import os
+import stat
 import time
 from collections import Counter
 from datetime import datetime, timezone
@@ -47,15 +48,46 @@ def _state_bytes(state: tuple[Any, ...]) -> bytes | None:
     return None
 
 
-def _read_disk(path: str) -> bytes | None:
-    """Bytes of a file on disk (read-only, capped), or None if unreadable/too large."""
+_O_READ = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+
+
+def _regular_size(path: str) -> int | None:
+    """Size of a regular file (symlinks followed), else None. stat never blocks on a FIFO."""
     try:
-        if os.path.getsize(path) > DISK_CAP:
+        st = os.stat(path)
+    except (OSError, ValueError):
+        return None
+    return st.st_size if stat.S_ISREG(st.st_mode) else None
+
+
+def _read_disk(path: str, size: int | None = None) -> bytes | None:
+    """Bytes of a regular file on disk (read-only, capped), or None if unreadable, too large or
+    not a regular file. FIFOs, sockets, devices and dirs are never opened, so this can't block."""
+    if size is None:
+        size = _regular_size(path)
+    if size is None or size > DISK_CAP:
+        return None
+    try:
+        fd = os.open(path, _O_READ)
+    except (OSError, ValueError):
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):  # swapped since the stat
             return None
-        with open(path, "rb") as f:
-            return f.read()
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            return f.read(DISK_CAP + 1)
     except OSError:
         return None
+    finally:
+        os.close(fd)
+
+
+def _disk_equals(path: str, want: bytes | None) -> bool:
+    """Is the file on disk byte-equal to want? Compares the size first; reads only on a tie."""
+    if want is None:
+        return False
+    size = _regular_size(path)
+    return size == len(want) and _read_disk(path, size) == want
 
 
 def _on_disk(path: str) -> bool:
@@ -109,6 +141,9 @@ def _record(log: PathLog) -> FileRecord:
         if ev.origin and ev.origin.session_id not in sessions:
             sessions.append(ev.origin.session_id)
     best = versions[best_i] if best_i is not None else None
+    stale_by = None
+    if best_i is not None:  # removals (ABSENT) after best are not staleness; unknown writes are
+        stale_by = next((v for v in versions[best_i + 1 :] if v.quality is Quality.UNKNOWN), None)
     stamps = [v.ts for v in versions if v.ts is not None]
     rec = FileRecord(
         path=log.display,
@@ -120,6 +155,7 @@ def _record(log: PathLog) -> FileRecord:
         removed_by=removed_by,
         moved_to=moved_to,
         binary=binary and best is None,
+        stale_by=stale_by,
     )
     rec._unrm_evs = log.evs  # type: ignore[attr-defined]  # for re-materializing content
     for v in versions:
@@ -141,12 +177,7 @@ def _disk(path: str, versions: list[Version], best: Version | None) -> DiskStatu
     last = _last_confirmed(versions)
     if best is None or last is not best or best.quality is not Quality.EXACT:
         return DiskStatus.CHANGED
-    try:
-        if os.path.getsize(path) != best.size:  # size first; hash only when sizes are equal
-            return DiskStatus.CHANGED
-    except OSError:
-        return DiskStatus.CHANGED
-    return DiskStatus.MATCH if _read_disk(path) == best.content else DiskStatus.CHANGED
+    return DiskStatus.MATCH if _disk_equals(path, best.content) else DiskStatus.CHANGED
 
 
 def scan(claude_dir: Path, flt: Filter | None = None, progress: Progress | None = None) -> Index:
@@ -259,7 +290,7 @@ def _diff_reason(want: bytes, got: bytes) -> str:
 
 
 def verify(index: Index) -> VerifyReport:
-    checked = exact = 0
+    checked = exact = stale_match = 0
     skipped: Counter[str] = Counter()
     items: list[VerifyItem] = []
     per: dict[str, list[int]] = {}
@@ -272,6 +303,10 @@ def verify(index: Index) -> VerifyReport:
             skipped["binary"] += 1
             continue
         if last is None or last.quality is not Quality.EXACT:
+            if last is not None and last.quality is Quality.UNKNOWN:
+                best = rec.best
+                if best is not None and best.quality is Quality.EXACT:
+                    stale_match += _disk_equals(path, _bytes_of(best))
             skipped[f"newest is {last.quality.value if last else 'unconfirmed'}"] += 1
             continue
         want = _bytes_of(last)
@@ -287,10 +322,11 @@ def verify(index: Index) -> VerifyReport:
         tally[1] += 1
         items.append(VerifyItem(path, ok, None if ok else _diff_reason(want, got)))
     by_source = {k: (v[0], v[1]) for k, v in per.items()}
-    return VerifyReport(checked, exact, skipped, items, by_source)
+    return VerifyReport(checked, exact, skipped, items, by_source, stale_match)
 
 
-def doctor(claude_dir: Path) -> DoctorReport:
+def doctor(claude_dir: Path, index: Index | None = None) -> DoctorReport:
+    """index: reuse a scan the caller already has (private; api.doctor always scans)."""
     claude_dir = Path(claude_dir)
     warnings: list[str] = []
     days: int | None = None
@@ -308,7 +344,7 @@ def doctor(claude_dir: Path) -> DoctorReport:
     history = (claude_dir / "file-history").is_dir()
     if not projects:
         warnings.append("no projects/ folder: nothing to scan")
-    idx = scan(claude_dir)
+    idx = index if index is not None else scan(claude_dir)
     st = idx.stats
     keep = days if days is not None else 30
     if st.oldest is not None:
