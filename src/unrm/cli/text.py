@@ -52,7 +52,15 @@ def what(v: Version) -> str:
 def best_label(rec: FileRecord) -> str | None:
     if rec.best is None:
         return None
-    return rec.best.quality.value + (" (stale)" if rec.stale_by else "")
+    return (
+        rec.best.quality.value
+        + (" (stale)" if rec.stale_by else "")
+        + (" (!)" if rec.best.warnings else "")
+    )
+
+
+def warning_notes(v: Version) -> list[str]:
+    return [f"warning: {w}" for w in v.warnings]
 
 
 def stale_note(rec: FileRecord) -> str | None:

@@ -522,3 +522,67 @@ def test_suffix_with_project_disambiguates(env) -> None:
     assert run("restore", "a.txt", "--dry-run").exit_code == 1  # still ambiguous without it
     r = run("show", "a.txt", "--project", "/p2", "--json")
     assert r.exit_code == 0 and js(r)["path"] == "/p2/a.txt"
+
+
+DUP = "a duplicate record with the same id but different content was ignored"
+
+
+def test_warned_version_marked_everywhere(env) -> None:
+    from dataclasses import replace
+
+    _, eng = env
+    p = "/proj/w.txt"
+    v = replace(ver(p, b"w\n"), warnings=(DUP,))
+    eng.index.files[p] = record(p, [v])
+    row = next(ln for ln in run("list").stdout.splitlines() if "w.txt" in ln)
+    assert "exact (!)" in row
+    out = run("show", p).stdout
+    assert "exact (!)" in out and f"warning: {DUP}" in out
+    item = js(run("restore", p, "--dry-run", "--json"))["items"][0]
+    assert f"warning: {DUP}" in (item["reason"] or "")
+    assert "warning:" in run("restore", p, "--dry-run").stdout
+
+
+def test_doctor_shows_dup_conflicts(env, monkeypatch: pytest.MonkeyPatch) -> None:
+    from unrm.engine import core
+
+    _, eng = env
+    claude = eng.index.stats.claude_dir
+    (claude / "projects").mkdir()
+    eng.index.stats.skipped["dup_conflict"] = 3
+    monkeypatch.setattr(core, "doctor", lambda d, index=None: eng.doctor(d))
+    assert "conflicting duplicate records ignored: 3" in run("doctor").stdout
+    eng.index.stats.skipped["dup_conflict"] = 0
+    assert "conflicting duplicate" not in run("doctor").stdout
+
+
+def _at_index(eng: FakeEngine) -> None:
+    b, a = "/p1/b.txt", "/p1/a.txt"
+    unk = ver(b, None, quality=api.Quality.UNKNOWN, source=api.Source.BASH_UNTRACKED,
+              minutes=25, command="sed -i s/a/b/ b.txt")  # fmt: skip
+    eng.index.files[b] = record(b, [ver(b, b"v1\n", minutes=20), unk, ver(b, b"v2\n", minutes=29)])
+    rm = ver(a, None, quality=api.Quality.ABSENT, source=api.Source.BASH_RM, minutes=10,
+             command="rm a.txt")  # fmt: skip
+    eng.index.files[a] = record(a, [ver(a, b"a\n"), rm])
+
+
+def test_restore_at_after_unknown_notes_stale(env) -> None:
+    _, eng = env
+    _at_index(eng)
+    r = run("restore", "/p1/b.txt", "--at", "2026-12-01T12:26:00Z", "--dry-run", "--json")
+    (item,) = js(r)["items"]
+    assert item["action"] == "create" and item["ts"].startswith("2026-12-01T12:20")
+    assert "stale at T: `sed -i s/a/b/ b.txt` at " in item["reason"]
+    r = run("restore", "/p1/b.txt", "--at", "2026-12-01T12:30:00Z", "--dry-run", "--json")
+    assert not js(r)["items"][0]["reason"]
+
+
+def test_restore_at_while_absent_notes_it(env) -> None:
+    _, eng = env
+    _at_index(eng)
+    r = run("restore", "/p1/a.txt", "--at", "2026-12-01T12:15:00Z", "--dry-run", "--json")
+    (item,) = js(r)["items"]
+    assert item["action"] == "create"
+    assert "file did not exist at T; restoring last content before it" in item["reason"]
+    r = run("restore", "/p1/a.txt", "--at", "2026-12-01T12:05:00Z", "--dry-run", "--json")
+    assert not js(r)["items"][0]["reason"]

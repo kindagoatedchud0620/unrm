@@ -15,7 +15,15 @@ from textual.widgets import DataTable, Footer, Input, Label, ProgressBar, Static
 from textual.worker import Worker, WorkerCancelled, WorkerState, get_current_worker
 
 from unrm.cli import safety
-from unrm.cli.text import best_label, clean, clean_text, display_root, local_ts, stale_note
+from unrm.cli.text import (
+    best_label,
+    clean,
+    clean_text,
+    display_root,
+    local_ts,
+    stale_note,
+    warning_notes,
+)
 from unrm.engine import api
 from unrm.engine.api import DiskStatus, FileRecord, Index, Version
 
@@ -124,9 +132,13 @@ class RestoreScreen(ModalScreen[None]):
         t.add_columns(*cols)
         for it in items:
             reason = "; ".join(x for x in (it.reason, self.notes.get(it.version.path)) if x)
-            row = [clean(display_root(it.target)), it.action.value, clean(reason)]
+            action = it.action.value
+            if it.action == safety.Action.SKIP_PARTIAL:
+                action = "partial (press p to include)"
+            row = [clean(display_root(it.target)), action, clean(reason)]
             if with_error:
-                row.append(f"error: {clean(it.error)}" if it.error else "ok")
+                done = "ok" if it.action in safety.WRITES else "skipped"
+                row.append(f"error: {clean(it.error)}" if it.error else done)
             t.add_row(*(Text(c) for c in row))
         t.focus()
 
@@ -364,7 +376,11 @@ class UnrmApp(App[None]):
         except Exception as e:
             self.notify(clean(f"Could not plan restore: {e}"), severity="error", markup=False)
             return
-        notes = {r.path: n for r in recs if (n := stale_note(r))}
+        notes = {
+            r.path: "; ".join(x for x in (stale_note(r), *warning_notes(r.best)) if x)
+            for r in recs
+            if r.best
+        }
         self.push_screen(RestoreScreen(plan, notes))
 
     def action_help(self) -> None:

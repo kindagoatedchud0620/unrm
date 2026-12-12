@@ -29,6 +29,7 @@ from unrm.cli.text import (
     local_ts,
     stale_note,
     tz_label,
+    warning_notes,
     what,
 )
 from unrm.engine import api
@@ -419,17 +420,19 @@ def show_cmd(
         c.out.print(_e(_removed_text(rec) or ""))
     if rec.stale_by:
         c.out.print(f"[yellow]stale:[/] best is {_e(stale_note(rec) or '')}; later bytes unknown")
+    for w in warning_notes(chosen) if chosen else []:
+        c.out.print(f"[yellow]{_e(w)}[/] (version `unrm restore` would use)")
     c.out.print(tz_label(), style="dim")
     t = Table(box=None, header_style="bold")
     for col in ("time", "source", "quality", "session", "note"):
         t.add_column(col, overflow="fold")
     for v, row in zip(versions, rows, strict=True):
-        note = v.note or (v.command or "")
+        note = "; ".join(x for x in (v.note or v.command, *warning_notes(v)) if x)
         if not v.confirmed:
             note = ("unconfirmed; " + note).strip("; ")
         if v is rec.stale_by:
             note = ("best is stale from here; " + note).strip("; ")
-        mark = " *" if v is chosen else ""
+        mark = (" (!)" if v.warnings else "") + (" *" if v is chosen else "")
         t.add_row(
             _short(v.ts), v.source.value, v.quality.value + mark, _e((row["session"] or "—")[:8]),
             _e(note),
@@ -516,6 +519,21 @@ def _restore_select(
     return sorted(found.values(), key=lambda r: r.path)
 
 
+def _at_notes(r: FileRecord, v: Version, at: datetime) -> list[str]:
+    """Why the state picked for --at may not be the file's state at T."""
+    vts = v.ts
+    if vts is None:
+        return []
+    later = [x for x in r.versions if x.ts and vts < x.ts <= at]
+    out = []
+    unk = next((x for x in later if x.quality == Quality.UNKNOWN or x is r.stale_by), None)
+    if unk is not None:
+        out.append(f"stale at T: {what(unk)} at {_short(unk.ts)}")
+    if later and later[-1].quality == Quality.ABSENT:
+        out.append("file did not exist at T; restoring last content before it")
+    return out
+
+
 def _no_version_item(r: FileRecord, at: datetime, root: Path) -> safety.PlannedWrite:
     first = next((v.ts for v in r.versions if v.ts), None)
     reason = f"no version at or before {_short(at)} (first seen {_short(first)})"
@@ -564,7 +582,7 @@ def restore_cmd(
             c.err.print(f"unrm: nothing matches under --project {_e(project)}")
         raise typer.Exit(NOTHING)
     versions: list[Version] = []
-    stale: dict[str, str] = {}
+    notes: dict[str, list[str]] = {}
     no_version: list[FileRecord] = []
     for r in recs:
         v = api.version_at(r, at_dt)
@@ -575,14 +593,11 @@ def restore_cmd(
                     no_version.append(r)
                 continue
             v = before[-1]
-        elif (
-            v is r.best
-            and r.stale_by
-            and (at_dt is None or r.stale_by.ts is None or r.stale_by.ts <= at_dt)
-        ):
-            # shortcut: only the engine's stale_by (relative to best) is known; an --at pick
-            # older than best is not checked for unknown changes in between
-            stale[r.path] = stale_note(r) or ""
+        elif at_dt is not None:
+            notes[r.path] = _at_notes(r, v, at_dt)
+        elif v is r.best and r.stale_by:
+            notes[r.path] = [stale_note(r) or ""]
+        notes.setdefault(r.path, []).extend(warning_notes(v))
         versions.append(safety.with_content(r, v))
     try:
         plan = safety.plan_restore(
@@ -602,8 +617,8 @@ def restore_cmd(
     if not yes_partial:
         plan.items = safety.skip_partials(plan.items)
     plan.items = [
-        replace(i, reason="; ".join(x for x in (i.reason, stale[i.version.path]) if x))
-        if i.version.path in stale and i.action in safety.WRITES
+        replace(i, reason="; ".join(x for x in (i.reason, *notes[i.version.path]) if x))
+        if notes.get(i.version.path) and i.action in safety.WRITES
         else i
         for i in plan.items
     ]
@@ -704,10 +719,13 @@ def _retention(days: int | None, is_default: bool) -> str:
 def doctor_cmd(ctx: typer.Context, as_json: JsonOpt = False) -> None:
     """Where the logs are, how far back they go, and what may limit recovery."""
     c = _get(ctx)
-    if c.verbose and (c.claude_dir / "projects").is_dir():
-        from unrm.engine import core  # private path: reuse the -v scan instead of scanning twice
+    dups = 0
+    if (c.claude_dir / "projects").is_dir():
+        from unrm.engine import core  # private path: reuse our scan instead of scanning twice
 
-        r = core.doctor(c.claude_dir, index=_scan(c))
+        index = _scan(c)
+        dups = index.stats.skipped.get("dup_conflict", 0)
+        r = core.doctor(c.claude_dir, index=index)
     else:
         r = api.doctor(c.claude_dir)
     data = {
@@ -723,6 +741,7 @@ def doctor_cmd(ctx: typer.Context, as_json: JsonOpt = False) -> None:
         "cleanup_is_default": r.cleanup_is_default,
         "file_history_missing_backups": r.file_history_missing_backups,
         "warnings": r.warnings,
+        "dup_conflicts": dups,
     }
     if c.json or as_json:
         _emit_json(c, data)
@@ -741,6 +760,8 @@ def doctor_cmd(ctx: typer.Context, as_json: JsonOpt = False) -> None:
         ("log retention", _retention(r.cleanup_period_days, r.cleanup_is_default)),
         ("missing file-history backups", r.file_history_missing_backups),
     ]
+    if dups:
+        lines.append(("conflicting duplicate records ignored", dups))
     for k, v in lines:
         c.out.print(f"{k}: {_e(v)}")
     c.out.print(tz_label(), style="dim")
