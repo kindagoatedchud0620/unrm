@@ -159,10 +159,18 @@ _RUNNERS = {
     "bunx": "",
     "pipx": "run",
 }
-_VALUE_OPTS = frozenset(
-    ["--with", "-p", "--python", "--project", "--directory", "--package", "--from", "-n"]
-    + ["--extra", "--group", "--env-file", "-s", "--signal", "-k", "--kill-after", "-u"]
-)
+_UV_OPTS = frozenset(["--with", "-p", "--python", "--project", "--directory", "--from"])
+_VALUE_OPTS: dict[str, frozenset[str]] = {  # wrapper options that take a value
+    "uv": _UV_OPTS | {"--package", "--extra", "--group", "--env-file", "--with-requirements"},
+    "uvx": _UV_OPTS,
+    "npx": frozenset(["-p", "--package"]),
+    "npm": frozenset(["-p", "--package"]),
+    "pipx": frozenset(["--spec"]),
+    "timeout": frozenset(["-s", "--signal", "-k", "--kill-after"]),
+    "nice": frozenset(["-n", "--adjustment"]),
+    "sudo": frozenset(["-u", "-g", "--user", "--group"]),
+    "env": frozenset(["-u", "--unset", "-C", "--chdir"]),
+}
 _INTERPRETERS = re.compile(r"^(?:python[\d.]*|node|bash|sh|zsh|ruby|tsx|deno)$")
 _CODE_OPTS = frozenset(["-c", "-e", "--eval", "-m", "-p", "--print"])
 # Write a tree without naming the files: taint every tracked path under the cwd.
@@ -461,21 +469,22 @@ def _unwrap(words: list[str]) -> list[str]:
                     return words
                 rest = rest[1:]
         elif head == "timeout":
-            rest = _skip_opts(rest)[1:]  # the duration
+            rest = _skip_opts(rest, head)[1:]  # the duration
         elif _INTERPRETERS.match(head) and head.startswith("python"):
             if rest[:1] != ["-m"] or len(rest) < 2:
                 return words
             rest = rest[1:]
         elif head not in _WRAPPERS:
             return words
-        words = _skip_opts(rest)
+        words = _skip_opts(rest, head)
     return words
 
 
-def _skip_opts(words: list[str]) -> list[str]:
+def _skip_opts(words: list[str], head: str) -> list[str]:
+    takes = _VALUE_OPTS.get(head, frozenset())
     i = 0
     while i < len(words) and (words[i].startswith("-") or "=" in words[i]):
-        i += 2 if words[i] in _VALUE_OPTS else 1
+        i += 2 if words[i] in takes else 1
     return words[i:]
 
 
@@ -512,10 +521,9 @@ def _tree_writer(name: str, words: list[str]) -> bool:
     if name == "cargo":
         return sub in ("fmt", "fix")
     if name == "go":
-        return sub in ("fmt", "generate") and len([w for w in args if w != sub]) <= 1
-    if name in _FORMATTERS:  # only when no path operand is given; a named path is narrower
-        paths = [w for w in args if not w.startswith("-") and w not in ("format", "check")]
-        return not paths
+        return sub in ("fmt", "generate")
+    if name in _FORMATTERS:  # unless a path is named (narrower); `-l 100`, `--select I` aren't
+        return not any(("/" in w or "." in w) and not w.startswith("-") for w in args)
     return False
 
 
@@ -537,6 +545,8 @@ def _git_repo_wide(sub: str, args: list[str]) -> bool:
 def _read_only(name: str, words: list[str]) -> bool:
     """R4's list of commands that never write files (with their write flags excluded)."""
     args = words[1:]
+    if "--version" in args or "--help" in args:
+        return True
     fix = any(w.startswith(("--fix", "--unsafe-fixes", "--write")) or w == "-w" for w in args)
     sub = next((w for w in args if not w.startswith("-")), "")
     if name in _READ_ONLY_TOOLS or (name == "tsc" and "--noEmit" in args):

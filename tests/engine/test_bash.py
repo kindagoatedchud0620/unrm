@@ -188,8 +188,12 @@ def test_operandless_tree_writers_taint_cwd() -> None:
         "timeout 60 make",
     ):
         assert ("untrackedtree", "/w/p") in ops(cmd), cmd
-    assert ("untrackedtree", "/w/p") not in ops("black src")  # a named path is narrower
-    assert ("untrackedtree", "/w/p/src") in ops("black src")
+    assert ("untrackedtree", "/w/p") not in ops("black src/")  # a named path is narrower
+    assert ("untrackedtree", "/w/p/src") in ops("black src/")
+    assert ("untrackedtree", "/w/p") in ops("ruff check --fix --select I")
+    assert ("rm", "/w/p/x", False) in ops("sudo -n rm x")
+    assert ("rm", "/w/p/x", False) in ops("sudo -u bob rm x")
+    assert ops("black --version") == []
 
 
 def test_checkers_and_wrappers_are_read_only() -> None:
