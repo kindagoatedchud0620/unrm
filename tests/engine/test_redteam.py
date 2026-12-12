@@ -421,3 +421,62 @@ def test_noncompact_records_parsed(tmp_path: Path) -> None:
     assert {p: r.best.sha256 for p, r in idx.files.items() if r.best} == compact
     assert len(compact) == 2
     assert idx.stats.unknown_shapes["mystery-record"] == 1
+
+
+# fix round 3 ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        'T=$(mktemp); jq . a.json > "$T" && mv "$T" a.json',
+        'cp "$SRC" a.json',
+        "for x in a b; do cp /tmp/$x a.json; done",
+    ],
+)
+def test_mv_from_variable_source_marks_dest_unknown(tmp_path: Path, cmd: str) -> None:
+    t = Tree(tmp_path)
+    s = t.session()
+    s.write("a.json", "{}\n")
+    s.bash(cmd)
+    s.bash("cp a.json a.bak")
+    idx = scan(t)
+    assert rec_of(idx, s.abs("a.json")).versions[-1].quality is api.Quality.UNKNOWN
+    bak = idx.files.get(canon(s.abs("a.bak")))
+    assert bak is None or bak.versions[-1].quality is api.Quality.UNKNOWN
+
+
+def test_sed_inplace_glob_taints_matches(tmp_path: Path) -> None:
+    t = Tree(tmp_path)
+    s = t.session()
+    s.write("n22.txt", "a\n")
+    s.write("keep.md", "a\n")
+    s.write("sub/deep.txt", "a\n")
+    s.bash("sed -i 's/a/b/' *.txt")
+    idx = scan(t)
+    assert rec_of(idx, s.abs("n22.txt")).versions[-1].quality is api.Quality.UNKNOWN
+    assert rec_of(idx, s.abs("keep.md")).versions[-1].quality is api.Quality.EXACT
+    assert rec_of(idx, s.abs("sub/deep.txt")).versions[-1].quality is api.Quality.EXACT
+
+
+@pytest.mark.parametrize(
+    ("cmd", "stdout", "tainted"),
+    [
+        ("git pull", "Already up to date.\n", False),
+        ("git pull", "Already up-to-date.\n", False),
+        ("git pull", "Updating 1..2\nFast-forward\n", True),
+        ("git stash", "No local changes to save\n", False),
+        ("git stash pop", "", True),
+        ("git pull && git -C other pull", "Already up to date.\n", True),
+    ],
+)
+def test_noop_pull_and_stash_skip_repo_taint(
+    tmp_path: Path, cmd: str, stdout: str, tainted: bool
+) -> None:
+    t = Tree(tmp_path)
+    s = t.session()
+    s.write("f.txt", "a\n")
+    s.write("other/g.txt", "a\n")
+    s.bash(cmd, stdout=stdout)
+    q = rec_of(scan(t), s.abs("f.txt")).versions[-1].quality
+    assert (q is api.Quality.UNKNOWN) is tainted

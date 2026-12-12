@@ -141,6 +141,12 @@ def _s(d: Any, key: str) -> str | None:
     return v if isinstance(v, str) else None
 
 
+_NOOP_GIT = {
+    "pull": ("Already up to date.", "Already up-to-date."),
+    "stash": ("No local changes to save", "No stash entries found."),
+}
+
+
 class Scanner:
     def __init__(self, claude_dir: Path, stats: ScanStats) -> None:
         self.claude_dir = claude_dir
@@ -560,6 +566,15 @@ class Scanner:
         parsed = bash.parse(cmd, cwd)
         if parsed.unparsed:
             self.stats.skipped["bash_unparsed"] += parsed.unparsed
+        # A no-op pull/stash says so; skip its repo-wide taint only when every such git command
+        # in this Bash call printed the marker (the output of several is mixed together).
+        out = tur_d.get("stdout")
+        out = out if isinstance(out, str) else ""
+        noop = set()
+        for sub, marks in _NOOP_GIT.items():
+            n = sum(1 for op in parsed.ops if op[0] == "tree" and op[2] == sub)
+            if n and sum(out.count(m) for m in marks) >= n:
+                noop.add(sub)
         for op in parsed.ops:
             k = op[0]
             if k == "rm":
@@ -576,7 +591,7 @@ class Scanner:
                 else:
                     note = "written by Bash heredoc with unknown content; state unknown"
                     ev("unknown", p, Source.BASH_UNTRACKED, note=note, **kw)
-            elif k == "tree":
+            elif k == "tree" and op[2] not in noop:
                 note = "repo-wide git command may have changed it; state unknown"
                 ev("unknown_tree", op[1], Source.BASH_UNTRACKED, note=note, **kw)
             elif k == "untrackedtree" and op[1] not in diffed:

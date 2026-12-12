@@ -9,6 +9,10 @@ def ops(cmd: str, cwd: str | None = CWD) -> list[tuple]:
     return parse(cmd, cwd).ops
 
 
+def trees(cmd: str) -> list[tuple]:
+    return [o[:2] for o in ops(cmd)]
+
+
 def hard(cmd: str) -> list[tuple]:
     return [o for o in ops(cmd) if not ((o[0] == "untracked" and o[2]) or o[0] == "untrackedtree")]
 
@@ -94,10 +98,10 @@ def test_repo_wide_git_commands() -> None:
         "git switch dev",
         "git -C sub cherry-pick abc",
     ):
-        assert ("tree", "/w/p/sub" if "-C" in cmd else "/w/p") in ops(cmd), cmd
-    assert ("tree", "/w/p") not in ops("git checkout -- a.py")
-    assert ("tree", "/w/p") not in ops("git stash list")
-    assert ("tree", "/w/p") not in ops("git status")
+        assert ("tree", "/w/p/sub" if "-C" in cmd else "/w/p") in trees(cmd), cmd
+    assert ("tree", "/w/p") not in trees("git checkout -- a.py")
+    assert ("tree", "/w/p") not in trees("git stash list")
+    assert ("tree", "/w/p") not in trees("git status")
 
 
 def test_package_managers_touch_manifests() -> None:
@@ -129,3 +133,117 @@ def test_shell_keywords() -> None:
     assert ops("for f in a b; do rm x.txt; done") == [("rm", "/w/p/x.txt", False)]
     assert ("untrackedtree", "/w/p/src") in ops("if true; then black src; fi")
     assert ops("n=$(grep -rl x . | wc -l)") == []
+
+
+# fix round 3 ---------------------------------------------------------------------------
+
+
+def test_mv_cp_unresolved_source_taints_destination() -> None:
+    # V-01 / RT-18: never drop the command when only a source is unknown
+    for cmd in (
+        'T=$(mktemp); jq . a.json > "$T" && mv "$T" a.json',
+        'cp "$SRC" a.json',
+        "cp /tmp/$x a.json",
+        "cp nomatch*.json a.json",
+    ):
+        assert ("untrackedtree", "/w/p/a.json") in ops(cmd), cmd
+    assert ("untrackedtree", "/w/p/out") in ops('mv "$A" b.txt out/')
+    assert ("untrackedglob", "/w/p/*.log", True) in ops("mv *.log out/")
+
+
+def test_glob_operands_of_writers_taint_matches() -> None:
+    # RT-19
+    assert ("untrackedglob", "/w/p/*.txt", True) in ops("sed -i 's/a/b/' *.txt")
+    assert ("untrackedglob", "/w/p/src/*.py", True) in ops("perl -pi -e 's/a/b/' src/*.py")
+    assert not any(
+        o[0] != "untrackedglob" and o[1] == "/w/p/*.txt" for o in ops("sed -i 's/a/b/' *.txt")
+    )
+
+
+def test_operandless_tree_writers_taint_cwd() -> None:
+    # RT-20
+    for cmd in (
+        "ruff format",
+        "ruff check --fix",
+        "black",
+        "isort",
+        "prettier --write",
+        "npx prettier -w",
+        "eslint --fix",
+        "gofmt -w",
+        "go fmt ./...",
+        "cargo fmt",
+        "make",
+        "make fmt",
+        "npm run lint -- --fix",
+        "pnpm run build",
+        "yarn run gen",
+        "pre-commit run --all-files",
+        "patch -p1 < fix.diff",
+        "tar xzf b.tgz",
+        "tar -xf b.tar",
+        "unzip -o b.zip",
+        "uvx ruff check --fix",
+        "uv run --with x black",
+        "timeout 60 make",
+    ):
+        assert ("untrackedtree", "/w/p") in ops(cmd), cmd
+    assert ("untrackedtree", "/w/p") not in ops("black src")  # a named path is narrower
+    assert ("untrackedtree", "/w/p/src") in ops("black src")
+
+
+def test_checkers_and_wrappers_are_read_only() -> None:
+    for cmd in (
+        "tsc --noEmit",
+        "npx tsc --noEmit -p .",
+        "ruff check src",
+        "uv run ruff check .",
+        "mypy src",
+        "uv run mypy src",
+        "pyright .",
+        "pytest tests/",
+        "python -m pytest -q tests",
+        "uv run pytest tests",
+        "eslint src",
+        "pnpm exec eslint .",
+        "cargo check",
+        "cargo test",
+        "cargo clippy",
+        "go vet ./...",
+        "go test ./...",
+        "node --check a.js",
+        "python -m py_compile a.py",
+        "python3 -m compileall src",
+        "timeout 30 pytest tests",
+        "env A=1 mypy src",
+        "nice -n 5 pytest tests",
+        "time pytest tests",
+        "poetry run pytest tests",
+        "bunx tsc --noEmit",
+    ):
+        assert ops(cmd) == [], cmd
+    assert ops("cargo clippy --fix") != []
+    assert ops("eslint --fix src") != []
+
+
+def test_interpreter_script_operand_not_tainted() -> None:
+    for cmd, script in (
+        ("python x.py", "/w/p/x.py"),
+        ("python3 -u x.py out.txt", "/w/p/x.py"),
+        ("uv run python x.py", "/w/p/x.py"),
+        ("node x.js", "/w/p/x.js"),
+        ("bash x.sh", "/w/p/x.sh"),
+        ("ruby x.rb", "/w/p/x.rb"),
+        ("timeout 60 python3 x.py", "/w/p/x.py"),
+    ):
+        got = ops(cmd)
+        assert not any(o[1] == script for o in got), cmd
+    assert ("untrackedtree", "/w/p/out.txt") in ops("python3 -u x.py out.txt")
+    assert ("untracked", "/w/p/a.py", True) in ops("python3 -c \"open('a.py','w')\"")
+
+
+def test_git_tree_op_names_subcommand() -> None:
+    assert ("tree", "/w/p", "pull") in ops("git pull")
+    assert ("tree", "/w/p", "stash") in ops("git stash")
+    assert ("tree", "/w/p", "apply") in ops("git apply x.diff")
+    assert ops("git apply --check x.diff") == []

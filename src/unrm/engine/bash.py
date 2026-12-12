@@ -5,7 +5,7 @@ parse() turns one Bash tool command into file operations on canonical paths:
   ("mv"|"cp", srcs, dst, into)     into: True = dst is a directory, None = decide at replay
   ("heredoc", path, body, quoted)  `cat > f <<'EOF'` (only `cat`, one `>` target)
   ("untracked", path, soft)        some unknown write; soft = only matters if path is tracked
-  ("tree", dir)                    repo-wide git command: every tracked path under dir (soft)
+  ("tree", dir, sub)               repo-wide git `sub`: every tracked path under dir (soft)
   ("untrackedtree", path)          operand of an unknown command: path and all under it (soft)
   ("untrackedglob", pattern, rec)  soft untracked for tracked paths matching a glob
 """
@@ -145,7 +145,28 @@ _VAR = re.compile(r"\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))")
 _KEYWORDS = frozenset(
     ["do", "done", "then", "else", "elif", "fi", "if", "while", "until", "esac", "!", "{", "}"]
 )
-_WRAPPERS = frozenset({"sudo", "command", "nohup", "time", "env", "exec", "builtin"})
+_WRAPPERS = frozenset({"sudo", "command", "nohup", "time", "env", "exec", "builtin", "nice"})
+# Launchers whose first operand is the real command: `uv run X`, `npx X`, `pnpm exec X`.
+_RUNNERS = {
+    "uv": "run",
+    "poetry": "run",
+    "pnpm": "exec",
+    "npm": "exec",
+    "uvx": "",
+    "npx": "",
+    "bunx": "",
+    "pipx": "run",
+}
+_VALUE_OPTS = frozenset(
+    ["--with", "-p", "--python", "--project", "--directory", "--package", "--from", "-n"]
+    + ["--extra", "--group", "--env-file", "-s", "--signal", "-k", "--kill-after", "-u"]
+)
+_INTERPRETERS = re.compile(r"^(?:python[\d.]*|node|bash|sh|zsh|ruby|tsx|deno)$")
+_CODE_OPTS = frozenset(["-c", "-e", "--eval", "-m", "-p", "--print"])
+# Write a tree without naming the files: taint every tracked path under the cwd.
+_ALWAYS_TREE = frozenset(["make", "gmake", "pre-commit", "patch", "unzip"])
+_FORMATTERS = frozenset(["black", "isort", "gofmt", "prettier", "eslint", "ruff", "autopep8"])
+_READ_ONLY_TOOLS = frozenset(["mypy", "pyright", "pytest", "py.test", "py_compile", "compileall"])
 
 
 @dataclass
@@ -340,10 +361,7 @@ def _command(
         words = []
     while words and re.match(r"^[A-Za-z_]\w*=", words[0]):
         words = words[1:]
-    while words and words[0] in _WRAPPERS:
-        words = words[1:]
-        while words and (words[0].startswith("-") or "=" in words[0]):
-            words = words[1:]
+    words = _unwrap(words)
     name = posixpath.basename(words[0]) if words else ""
 
     heredoc_full = (
@@ -371,7 +389,7 @@ def _command(
     if not ok:  # subshell: cwd unknown, so only a known read-only command is let through
         res.unparsed += 1
         if not _read_only(name, words):
-            _catch_all(words, "".join(b for _, b in docs), cwd, res)
+            _catch_all(_operands(name, words), "".join(b for _, b in docs), cwd, res)
         return cwd
     if not words or name == "export":
         return cwd
@@ -395,10 +413,10 @@ def _command(
             if root is None:
                 res.unparsed += 1
             else:
-                res.ops.append(("tree", root))
+                res.ops.append(("tree", root, sub))
         elif sub == "mv":
             _mv_cp("mv", rest[1:], cwd, res)
-        elif sub not in GIT_READ_ONLY:
+        elif sub not in GIT_READ_ONLY and sub != "apply":  # `apply --check` only reads
             _catch_all(rest[1:], "", cwd, res)
         return cwd
     verbs = _PKG_VERBS.get(name)
@@ -416,9 +434,85 @@ def _command(
     elif name in ("mv", "cp"):
         _mv_cp(name, words[1:], cwd, res)
     elif not _read_only(name, words):
+        if _tree_writer(name, words):
+            root = canon(cwd) if cwd else None
+            if root is None:
+                res.unparsed += 1
+            elif root != "/":
+                res.ops.append(("untrackedtree", root))
         body = "" if name == "cat" else "".join(b for _, b in docs)
-        _catch_all(words[1:], body, cwd, res)
+        _catch_all(_operands(name, words), body, cwd, res)
     return cwd
+
+
+def _unwrap(words: list[str]) -> list[str]:
+    """Strip `sudo`, `env A=1`, `timeout 60`, `nice -n 5`, `uv run`, `npx`, `python -m X` -> X."""
+    while words:
+        head = posixpath.basename(words[0])
+        rest = words[1:]
+        if head in _RUNNERS:
+            verb = _RUNNERS[head]
+            if verb:
+                if not rest or rest[0] != verb:
+                    return words
+                rest = rest[1:]
+        elif head == "timeout":
+            rest = _skip_opts(rest)[1:]  # the duration
+        elif _INTERPRETERS.match(head) and head.startswith("python"):
+            if rest[:1] != ["-m"] or len(rest) < 2:
+                return words
+            rest = rest[1:]
+        elif head not in _WRAPPERS:
+            return words
+        words = _skip_opts(rest)
+    return words
+
+
+def _skip_opts(words: list[str]) -> list[str]:
+    i = 0
+    while i < len(words) and (words[i].startswith("-") or "=" in words[i]):
+        i += 2 if words[i] in _VALUE_OPTS else 1
+    return words[i:]
+
+
+def _operands(name: str, words: list[str]) -> list[str]:
+    """Catch-all operands. An interpreter reads its script operand (it does not write it); a
+    `go ./...` package pattern names the tree."""
+    args = [w[:-4] or "." if w.endswith("/...") else w for w in words[1:]]
+    if not _INTERPRETERS.match(name):
+        return args
+    if name == "deno" and args[:1] == ["run"]:
+        args = args[1:]
+    for i, w in enumerate(args):
+        if w in _CODE_OPTS:
+            return args
+        if not w.startswith("-"):
+            return args[:i] + args[i + 1 :]
+    return args
+
+
+def _tree_writer(name: str, words: list[str]) -> bool:
+    """RT-20: commands that rewrite files under the cwd without naming them."""
+    args = words[1:]
+    sub = next((w for w in args if not w.startswith("-")), "")
+    if name in _ALWAYS_TREE:
+        return "--dry-run" not in args and "-l" not in args
+    if name in ("npm", "pnpm", "yarn", "bun"):
+        return sub == "run"
+    if name == "tar":
+        return bool(
+            {"--extract", "--get"} & set(args)
+            or (args and not args[0].startswith("-") and "x" in args[0])
+            or any(w[:1] == "-" and w[1:2] != "-" and "x" in w for w in args)
+        )
+    if name == "cargo":
+        return sub in ("fmt", "fix")
+    if name == "go":
+        return sub in ("fmt", "generate") and len([w for w in args if w != sub]) <= 1
+    if name in _FORMATTERS:  # only when no path operand is given; a named path is narrower
+        paths = [w for w in args if not w.startswith("-") and w not in ("format", "check")]
+        return not paths
+    return False
 
 
 def _git_repo_wide(sub: str, args: list[str]) -> bool:
@@ -426,6 +520,8 @@ def _git_repo_wide(sub: str, args: list[str]) -> bool:
         return True
     if sub == "stash":  # plain/push/save revert the working tree, pop/apply rewrite it
         return not args or args[0].startswith("-") or args[0] in ("push", "save", "pop", "apply")
+    if sub == "apply":  # RT-20: patches files without naming them on the command line
+        return not {"--check", "--stat", "--numstat", "--summary"} & set(args)
     if sub == "reset":
         return "--hard" in args
     if sub == "checkout":  # `checkout <branch>`; `checkout -- f` / `checkout -b new` name no files
@@ -436,6 +532,25 @@ def _git_repo_wide(sub: str, args: list[str]) -> bool:
 
 def _read_only(name: str, words: list[str]) -> bool:
     """R4's list of commands that never write files (with their write flags excluded)."""
+    args = words[1:]
+    fix = any(w.startswith(("--fix", "--unsafe-fixes", "--write")) or w == "-w" for w in args)
+    sub = next((w for w in args if not w.startswith("-")), "")
+    if name in _READ_ONLY_TOOLS or (name == "tsc" and "--noEmit" in args):
+        return True
+    if name == "ruff":
+        return (sub == "check" and not fix) or (
+            sub == "format" and bool({"--check", "--diff"} & set(args))
+        )
+    if name in ("eslint", "prettier"):
+        return not fix and (name == "eslint" or bool({"--check", "-c"} & set(args)))
+    if name in ("black", "isort"):
+        return bool({"--check", "--diff", "--check-only"} & set(args))
+    if name == "cargo":
+        return sub in ("check", "test", "clippy", "build") and not fix
+    if name == "go":
+        return sub in ("vet", "test", "build", "list", "version", "env")
+    if name == "node" and ("--check" in args or "-c" in args):
+        return True
     if name == "sed":
         return not any(
             w.startswith("--in-place") or (w[:1] == "-" and w[1:2] != "-" and "i" in w)
@@ -448,10 +563,10 @@ def _read_only(name: str, words: list[str]) -> bool:
             return False
         for i, w in enumerate(words):
             if w in ("-exec", "-execdir", "-ok", "-okdir"):
-                sub = words[i + 1 :]
-                end = next((j for j, x in enumerate(sub) if x in _FIND_END), len(sub))
-                sub = sub[:end]
-                if not sub or not _read_only(posixpath.basename(sub[0]), sub):
+                cmd = words[i + 1 :]
+                end = next((j for j, x in enumerate(cmd) if x in _FIND_END), len(cmd))
+                cmd = cmd[:end]
+                if not cmd or not _read_only(posixpath.basename(cmd[0]), cmd):
                     return False
         return True
     return name in READ_ONLY
@@ -499,6 +614,15 @@ def _mv_cp(verb: str, args: list[str], cwd: str | None, res: Parsed) -> None:
     srcs = [_resolve(w, cwd) for w in operands]
     if dst is None or any(s is None for s in srcs) or any(_GLOB.search(w) for w in operands):
         res.unparsed += 1
+        if dst is None:
+            return
+        # V-01/RT-18: a source we can't name still overwrote the destination (or files in it)
+        res.ops.append(("untrackedtree", dst))
+        if verb == "mv":  # and the sources we can name are gone or changed
+            for w, s in zip(operands, srcs, strict=True):
+                if s is not None:
+                    glob_op = ("untrackedglob", s, True) if _GLOB.search(w) else None
+                    res.ops.append(glob_op or ("untrackedtree", s))
         return
     into = True if (explicit or target.endswith("/") or len(srcs) > 1) else None
     res.ops.append((verb, srcs, dst, into))
@@ -516,7 +640,8 @@ def _catch_all(words: list[str], body: str, cwd: str | None, res: Parsed) -> Non
         p = None if w.startswith("-") or cwd_val else _resolve(w, cwd)
         if p is not None and p != "/" and p not in seen:
             seen.add(p)
-            res.ops.append(("untrackedtree", p))
+            # RT-19: a glob operand taints the tracked paths it matches (and under them)
+            res.ops.append(("untrackedglob", p, True) if _GLOB.search(w) else ("untrackedtree", p))
     frags = [f for w in words for f in _FRAGMENT.findall(w)]
     for w in frags + _FRAGMENT.findall(body)[:_MAX_FRAGMENTS]:
         w = w.strip(".,:;") if not w.startswith(".") else w.rstrip(",:;")
