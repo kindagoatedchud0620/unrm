@@ -194,6 +194,9 @@ def test_operandless_tree_writers_taint_cwd() -> None:
     assert ("rm", "/w/p/x", False) in ops("sudo -n rm x")
     assert ("rm", "/w/p/x", False) in ops("sudo -u bob rm x")
     assert ops("black --version") == []
+    assert ops('gh pr create --title t --body "see src/a.py"') == []
+    assert ops("git push origin main") == []
+    assert ("untrackedtree", "/w/p") in ops("gh pr checkout 12")
 
 
 def test_checkers_and_wrappers_are_read_only() -> None:

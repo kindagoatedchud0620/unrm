@@ -118,6 +118,7 @@ GIT_READ_ONLY = frozenset(
         "shortlog",
         "reflog",
         "grep",
+        "push",
     ]
 )
 # Git subcommands that rewrite the working tree without naming the files they touch.
@@ -520,6 +521,8 @@ def _tree_writer(name: str, words: list[str]) -> bool:
         )
     if name == "cargo":
         return sub in ("fmt", "fix")
+    if name == "gh":  # `gh pr checkout` switches the branch
+        return "checkout" in args[:3] or "sync" in args[:3]
     if name == "go":
         return sub in ("fmt", "generate")
     if name in _FORMATTERS:  # unless a path is named (narrower); `-l 100`, `--select I` aren't
@@ -563,6 +566,8 @@ def _read_only(name: str, words: list[str]) -> bool:
         return sub in ("check", "test", "clippy", "build") and not fix
     if name == "go":
         return sub in ("vet", "test", "build", "list", "version", "env")
+    if name == "gh":  # GitHub CLI talks to the server; these few change local files
+        return not {"checkout", "clone", "download", "sync"} & set(args[:3])
     if name == "node" and ("--check" in args or "-c" in args):
         return True
     if name == "sed":
