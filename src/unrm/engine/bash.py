@@ -17,6 +17,7 @@ import os
 import posixpath
 import re
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any
 
 from unrm.engine.paths import canon
@@ -27,6 +28,7 @@ _HEREDOC = re.compile(r"(?<!<)<<(?!<)(-?)\s*(?:'([^']*)'|\"([^\"]*)\"|\\?([A-Za-
 _FD = re.compile(r"(?<![\w$&>])\d+(?=>)")
 _FRAGMENT = re.compile(r"[\w.~+@%-]*[./][\w./~+@%-]*")
 _GLOB = re.compile(r"[*?\[]")
+_PATHLIKE = re.compile(r"[\w./~*?\[\]@%+,-]+")
 _MAX_FRAGMENTS = 2000
 _CWD_OPTS = frozenset(["--cwd", "--chdir", "--workdir", "--working-directory"])
 _FIND_END = frozenset([";", "+", "\\;", "';'", '";"'])
@@ -202,8 +204,9 @@ def _cut_heredocs(command: str) -> tuple[str, list[tuple[bool, str]]]:
     return "\n".join(out), docs
 
 
-_WORD = re.compile(
-    r"""(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^ \t\r\n'"\\;&|<>()]+)+|[;&|<>()\n]+|[ \t\r]+|(.)""",
+_WORD = re.compile(  # (word | operator run | stray quote), leading blanks skipped
+    r"""[ \t\r]*(?:((?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^ \t\r\n'"\\;&|<>()]+)+)"""
+    r"""|([;&|<>()\n]+)|([^ \t\r]))""",
     re.S,
 )
 _PIECE = re.compile(r"""'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^'"\\]+""", re.S)
@@ -229,22 +232,22 @@ def _unquote(word: str) -> str:
 def _tokens(script: str) -> list[str] | None:
     """POSIX-style words and operator runs (;&|<>() and newline). None on unbalanced quotes."""
     out: list[str] = []
-    for m in _WORD.finditer(_FD.sub(" ", script)):
-        if m.group(1) is not None:
+    for tok, op, bad in _WORD.findall(_FD.sub(" ", script)):
+        if bad:
             return None
-        tok = m.group(0)
-        if tok[0] in " \t\r":
-            continue
-        if tok[0] in ";&|<>()\n":
-            out.append(tok)
+        if op:
+            out.append(op)
         else:  # a quoted/escaped `\(` or `\;` stays raw so it is never read as an operator
             word = _unquote(tok)
             out.append(tok if _is_punct(word) else word)
     return out
 
 
+_PUNCT = frozenset("();<>|&\n")
+
+
 def _is_punct(tok: str) -> bool:
-    return bool(tok) and not tok.strip("();<>|&\n")
+    return tok[:1] in _PUNCT and not tok.strip("();<>|&\n")
 
 
 def _segments(tokens: list[str]) -> list[tuple[list[str], bool]]:
@@ -275,6 +278,7 @@ def _segments(tokens: list[str]) -> list[tuple[list[str], bool]]:
     return segs
 
 
+@lru_cache(maxsize=1 << 16)  # the same operands recur across commands (~3x on real logs)
 def _resolve(word: str, cwd: str | None) -> str | None:
     if "$" in word or "`" in word or not word:
         return None
@@ -641,7 +645,9 @@ def _catch_all(words: list[str], body: str, cwd: str | None, res: Parsed) -> Non
         if p is not None and p != "/" and p not in seen:
             seen.add(p)
             # RT-19: a glob operand taints the tracked paths it matches (and under them)
-            res.ops.append(("untrackedglob", p, True) if _GLOB.search(w) else ("untrackedtree", p))
+            # (only path-like words: `-c "print(a[0])"` code is not a glob)
+            is_glob = _GLOB.search(w) and _PATHLIKE.fullmatch(w)
+            res.ops.append(("untrackedglob", p, True) if is_glob else ("untrackedtree", p))
     frags = [f for w in words for f in _FRAGMENT.findall(w)]
     for w in frags + _FRAGMENT.findall(body)[:_MAX_FRAGMENTS]:
         w = w.strip(".,:;") if not w.startswith(".") else w.rstrip(",:;")

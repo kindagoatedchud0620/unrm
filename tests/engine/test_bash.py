@@ -247,3 +247,7 @@ def test_git_tree_op_names_subcommand() -> None:
     assert ("tree", "/w/p", "stash") in ops("git stash")
     assert ("tree", "/w/p", "apply") in ops("git apply x.diff")
     assert ops("git apply --check x.diff") == []
+
+
+def test_code_strings_are_not_globs() -> None:
+    assert not any(o[0] == "untrackedglob" for o in ops('python3 -c "print(a[0])"'))

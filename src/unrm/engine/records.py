@@ -141,6 +141,7 @@ def _s(d: Any, key: str) -> str | None:
     return v if isinstance(v, str) else None
 
 
+_SKIP_TYPES = (b"api-request", b'data-flow-records"')
 _NOOP_GIT = {
     "pull": ("Already up to date.", "Already up-to-date."),
     "stash": ("No local changes to save", "No stash entries found."),
@@ -178,11 +179,11 @@ class Scanner:
                     st.garbled += 1
                     continue
                 head = line[:64]
-                if b'"type":"api-request' in head:
+                t = line.find(b'"type":"', 0, 256)  # bookkeeping records never carry file ops
+                if t >= 0 and line.startswith(_SKIP_TYPES, t + 8):
                     continue
                 if not (
-                    b'"tool_use"' in line
-                    or b'"tool_result"' in line
+                    b'"tool_' in line  # "tool_use" / "tool_result" in one pass over the line
                     or b'"file-history-' in head
                     or b'"file-history-' in line[-160:]  # key order changed: type last
                     or b'"edited_text_file"' in line[:1024]
