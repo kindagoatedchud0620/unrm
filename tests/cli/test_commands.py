@@ -510,3 +510,15 @@ def test_parse_time_total(s: str) -> None:
     except typer.BadParameter:
         return
     assert isinstance(dt, datetime) and dt.tzinfo is not None
+
+
+def test_suffix_with_project_disambiguates(env) -> None:
+    _, eng = env
+    for p in ("/p1/a.txt", "/p2/a.txt"):
+        eng.index.files[p] = record(p, [ver(p, p.encode())])
+    r = run("restore", "a.txt", "--project", "/p1", "--dry-run", "--json")
+    assert r.exit_code == 0, r.output
+    assert [i["path"] for i in js(r)["items"]] == ["/p1/a.txt"]
+    assert run("restore", "a.txt", "--dry-run").exit_code == 1  # still ambiguous without it
+    r = run("show", "a.txt", "--project", "/p2", "--json")
+    assert r.exit_code == 0 and js(r)["path"] == "/p2/a.txt"

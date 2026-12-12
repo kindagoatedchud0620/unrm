@@ -330,13 +330,18 @@ def missing_cmd(
 app.command("deleted", help="Alias for missing.", epilog=EPILOG)(missing_cmd)
 
 
-def _lookup(index: Index, arg: str) -> tuple[list[FileRecord], bool]:
-    """(records, by_suffix): direct matches, else (non-glob only) a unique-suffix fallback."""
-    recs = [r for r in index.files.values() if _matches(r.path, arg)]
+def _lookup(index: Index, arg: str, project: Path | None = None) -> tuple[list[FileRecord], bool]:
+    """(records, by_suffix): direct matches, else (non-glob only) a unique-suffix fallback.
+    --project filters first, so a suffix unique under it isn't called ambiguous."""
+    files = list(index.files.values())
+    if project is not None:
+        pre = os.path.abspath(project).replace(os.sep, "/").rstrip("/") + "/"
+        files = [r for r in files if r.path.startswith(pre)]
+    recs = [r for r in files if _matches(r.path, arg)]
     if recs or _has_glob(arg):
         return recs, False
     suffix = "/" + arg.lstrip("/")
-    return [r for r in index.files.values() if r.path.endswith(suffix)], True
+    return [r for r in files if r.path.endswith(suffix)], True
 
 
 def _no_match(c: Ctx, arg: str) -> None:
@@ -350,8 +355,8 @@ def _ambiguous(c: Ctx, arg: str, recs: list[FileRecord]) -> None:
         c.err.print(f"  {_e(r.path)}")
 
 
-def _find_one(c: Ctx, index: Index, path: str) -> FileRecord:
-    recs, _ = _lookup(index, path)
+def _find_one(c: Ctx, index: Index, path: str, project: Path | None = None) -> FileRecord:
+    recs, _ = _lookup(index, path, project)
     exact = [r for r in recs if r.path in (path, os.path.abspath(path))]
     if len(exact) == 1 or len(recs) == 1:
         return (exact or recs)[0]
@@ -372,12 +377,13 @@ def show_cmd(
     diff: Annotated[
         bool, typer.Option("--diff/--no-diff", metavar="", help="Diffs between versions.")
     ] = True,
+    project: ProjectOpt = None,
     as_json: JsonOpt = False,
 ) -> None:
     """Timeline of one file."""
     c = _get(ctx)
     at_dt = parse_time(at)
-    rec = _find_one(c, _scan(c), path)
+    rec = _find_one(c, _scan(c), path, project)
     versions = [v for v in rec.versions if at_dt is None or (v.ts is not None and v.ts <= at_dt)]
     chosen = api.version_at(rec, at_dt)
     rows: list[dict[str, Any]] = []
@@ -500,16 +506,13 @@ def _restore_select(
 ) -> list[FileRecord]:
     found: dict[str, FileRecord] = {}
     for p in paths:
-        recs, by_suffix = _lookup(index, p)
+        recs, by_suffix = _lookup(index, p, project)
         if by_suffix and len(recs) > 1:
             _ambiguous(c, p, recs)
             raise typer.Exit(NOTHING)
-        if not recs:
+        if not recs and (project is None or not _lookup(index, p)[0]):
             _no_match(c, p)
         found.update((r.path, r) for r in recs)
-    if project is not None:
-        pre = os.path.abspath(project).replace(os.sep, "/").rstrip("/") + "/"
-        found = {k: r for k, r in found.items() if k.startswith(pre)}
     return sorted(found.values(), key=lambda r: r.path)
 
 
