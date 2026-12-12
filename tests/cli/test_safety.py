@@ -370,23 +370,33 @@ def test_skip_partials(tmp_path: Path) -> None:
 # --- RT-07: display strings ---------------------------------------------------------
 
 _FORBIDDEN = {*map(chr, range(0x20)), *map(chr, range(0x7F, 0xA0)), "؜", "‎",
-              "‏", *map(chr, range(0x202A, 0x202F)), *map(chr, range(0x2066, 0x206A))}  # fmt: skip
+              "‏", *map(chr, range(0x202A, 0x202F)), *map(chr, range(0x2066, 0x206A)),
+              *map(chr, range(0x200B, 0x2010)), *map(chr, range(0x2060, 0x2065)), "\ufeff",
+              "\u180e", "\u2028", "\u2029", "\U000e0001",
+              *map(chr, range(0xE0020, 0xE0080))}  # fmt: skip
 
 
 @settings(max_examples=500)
 @given(s=st.text(alphabet=st.one_of(st.sampled_from(sorted(_FORBIDDEN)), st.characters())))
 def test_clean_removes_control_and_bidi(s: str) -> None:
+    import unicodedata
+
     from unrm.cli.text import clean, clean_text
 
-    assert not _FORBIDDEN & set(clean(s))
-    assert not (_FORBIDDEN - {"\n", "\t"}) & set(clean_text(s))
-    if not _FORBIDDEN & set(s) and "\\" not in s:
+    def bad(c: str) -> bool:
+        return c in _FORBIDDEN or unicodedata.category(c) in ("Cc", "Cf", "Cs", "Zl", "Zp")
+
+    assert not any(map(bad, clean(s)))
+    assert not any(bad(c) for c in clean_text(s) if c not in "\n\t")
+    if not any(map(bad, s)):
         assert clean(s) == s
 
 
 @settings(max_examples=200)
 @given(
-    s=st.text(alphabet=st.one_of(st.sampled_from(sorted(_FORBIDDEN | set("[]/"))), st.characters()))
+    s=st.text(
+        alphabet=st.one_of(st.sampled_from(sorted(_FORBIDDEN | set("[]/:"))), st.characters())
+    )
 )
 def test_rendered_table_has_no_raw_controls(s: str) -> None:
     import io
@@ -404,6 +414,20 @@ def test_rendered_table_has_no_raw_controls(s: str) -> None:
     assert not (_FORBIDDEN - {"\n"}) & set(buf.getvalue())
 
 
+@pytest.mark.parametrize("ch", ["\u200b", "\ufeff", "\u2060", "\u180e", "\u2028", "\u2029"])
+def test_clean_makes_invisible_chars_visible(ch: str) -> None:
+    from unrm.cli.text import clean, clean_text
+
+    assert clean(f"/x/a{ch}b") == f"/x/a\\u{ord(ch):04x}b"
+    assert ch not in clean_text(f"a{ch}b\n")
+
+
+def test_clean_tag_chars() -> None:
+    from unrm.cli.text import clean
+
+    assert clean("a\U000e0041b") == "a\\U000e0041b"
+
+
 def test_same_second_default_roots_get_suffix(tmp_path, monkeypatch) -> None:
     from unrm.cli import safety
 
@@ -411,3 +435,52 @@ def test_same_second_default_roots_get_suffix(tmp_path, monkeypatch) -> None:
     (tmp_path / "unrm-restored" / "20260101-000000").mkdir(parents=True)
     plan = safety.plan_restore([], claude_dir=tmp_path / ".claude", now="20260101-000000")
     assert plan.root.name == "20260101-000000-2"
+
+
+# --- RT-24: a missing --to whose parent is swapped between plan and apply --------------
+
+
+@posix_only
+@pytest.mark.parametrize("dir_fd", [True, False])
+@pytest.mark.parametrize("into", ["claude", "victim"])
+def test_apply_refuses_parent_swapped_into_claude_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dir_fd: bool, into: str
+) -> None:
+    monkeypatch.setattr(safety, "_HAS_DIR_FD", dir_fd)
+    r, claude, victim = tmp_path / "R", tmp_path / "R" / ".claude", tmp_path / "victim"
+    claude.mkdir(parents=True)
+    victim.mkdir()
+    (claude / "keep").write_text("k")
+    plan = plan_restore([ver("/x.txt")], claude_dir=claude, to=r / "a" / "out")
+    (r / "a").symlink_to(claude if into == "claude" else victim)
+    res = apply_plan(plan, confirm=yes)
+    assert res[0].error and "output folder" in res[0].error
+    assert sorted(p.name for p in claude.iterdir()) == ["keep"]
+    assert list(victim.iterdir()) == []
+
+
+@posix_only
+@pytest.mark.parametrize("dir_fd", [True, False])
+def test_apply_refuses_root_under_claude_dir_by_inode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dir_fd: bool
+) -> None:
+    monkeypatch.setattr(safety, "_HAS_DIR_FD", dir_fd)
+    r, claude = tmp_path / "R", tmp_path / "claude-later"
+    r.mkdir()
+    plan = plan_restore([ver("/x.txt")], claude_dir=claude, to=r / "new" / "out")
+    claude.symlink_to(r)  # the claude dir now *is* R: nothing may be created below it
+    res = apply_plan(plan, confirm=yes)
+    assert res[0].error and "claude dir" in res[0].error
+    assert list(r.iterdir()) == []
+
+
+@posix_only
+def test_missing_to_under_symlinked_ancestor_still_works(tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    (tmp_path / "link").symlink_to(real)
+    plan = plan_restore(
+        [ver("/x.txt")], claude_dir=tmp_path / "c", to=tmp_path / "link" / "n" / "o"
+    )
+    assert not apply_plan(plan, confirm=yes)[0].error
+    assert (real / "n" / "o" / "x.txt").read_bytes() == b"hello\n"
