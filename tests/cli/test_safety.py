@@ -435,3 +435,52 @@ def test_same_second_default_roots_get_suffix(tmp_path, monkeypatch) -> None:
     (tmp_path / "unrm-restored" / "20260101-000000").mkdir(parents=True)
     plan = safety.plan_restore([], claude_dir=tmp_path / ".claude", now="20260101-000000")
     assert plan.root.name == "20260101-000000-2"
+
+
+# --- RT-24: a missing --to whose parent is swapped between plan and apply --------------
+
+
+@posix_only
+@pytest.mark.parametrize("dir_fd", [True, False])
+@pytest.mark.parametrize("into", ["claude", "victim"])
+def test_apply_refuses_parent_swapped_into_claude_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dir_fd: bool, into: str
+) -> None:
+    monkeypatch.setattr(safety, "_HAS_DIR_FD", dir_fd)
+    r, claude, victim = tmp_path / "R", tmp_path / "R" / ".claude", tmp_path / "victim"
+    claude.mkdir(parents=True)
+    victim.mkdir()
+    (claude / "keep").write_text("k")
+    plan = plan_restore([ver("/x.txt")], claude_dir=claude, to=r / "a" / "out")
+    (r / "a").symlink_to(claude if into == "claude" else victim)
+    res = apply_plan(plan, confirm=yes)
+    assert res[0].error and "output folder" in res[0].error
+    assert sorted(p.name for p in claude.iterdir()) == ["keep"]
+    assert list(victim.iterdir()) == []
+
+
+@posix_only
+@pytest.mark.parametrize("dir_fd", [True, False])
+def test_apply_refuses_root_under_claude_dir_by_inode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dir_fd: bool
+) -> None:
+    monkeypatch.setattr(safety, "_HAS_DIR_FD", dir_fd)
+    r, claude = tmp_path / "R", tmp_path / "claude-later"
+    r.mkdir()
+    plan = plan_restore([ver("/x.txt")], claude_dir=claude, to=r / "new" / "out")
+    claude.symlink_to(r)  # the claude dir now *is* R: nothing may be created below it
+    res = apply_plan(plan, confirm=yes)
+    assert res[0].error and "claude dir" in res[0].error
+    assert list(r.iterdir()) == []
+
+
+@posix_only
+def test_missing_to_under_symlinked_ancestor_still_works(tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    (tmp_path / "link").symlink_to(real)
+    plan = plan_restore(
+        [ver("/x.txt")], claude_dir=tmp_path / "c", to=tmp_path / "link" / "n" / "o"
+    )
+    assert not apply_plan(plan, confirm=yes)[0].error
+    assert (real / "n" / "o" / "x.txt").read_bytes() == b"hello\n"
