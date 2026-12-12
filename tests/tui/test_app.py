@@ -179,6 +179,9 @@ def real_safety(monkeypatch, tmp_path):
 
     monkeypatch.chdir(tmp_path)
     exact = fakes.record("/proj/a.txt", DiskStatus.MISSING, 1)
+    wv = replace(exact.best, warnings=("dup ignored",))
+    exact.versions[exact.versions.index(exact.best)] = wv
+    exact.best = wv
     part = fakes.record("/proj/b.txt", DiskStatus.MISSING, 2)
     pv = replace(part.best, quality=Quality.PARTIAL, known_lines=((1, 2),))
     part.best, part.versions[1] = pv, pv
@@ -210,12 +213,16 @@ async def test_partial_needs_second_confirm_and_ok_count(real_safety) -> None:
         await pilot.press("space", "space", "space", "r")
         rows = _plan_rows(app)
         acts = sorted(r[1] for r in rows)
-        assert acts == ["create", "create", "skip: partial (use --yes-partial)"]
+        assert acts == ["create", "create", "partial (press p to include)"]
+        a_row = next(r for r in rows if "a.txt" in r[0])
+        assert "warning: dup ignored" in a_row[2]
         hint = str(app.screen.query_one("#restore-hint").render())
         assert "p: also write 1 partial" in hint
         await pilot.press("y")
         title = str(app.screen.query_one("#restore-title").render())
         assert "(2 ok, 1 skipped, 0 errors)" in title
+        results = {r[0].rsplit("/", 1)[-1]: r[3] for r in _plan_rows(app)}
+        assert results["b.txt.unrm-partial"] == "skipped" and results["a.txt"] == "ok"
         assert not list(real_safety.rglob("*.unrm-partial"))
         await pilot.press("escape", "r")
         await pilot.press("p")
@@ -230,6 +237,7 @@ async def test_stale_marker_and_escaped_paths(real_safety) -> None:
         await started(app, pilot)
         t = app.query_one("#files", DataTable)
         rows = [[str(c) for c in t.get_row_at(i)] for i in range(t.row_count)]
+        assert next(r for r in rows if "a.txt" in r[4])[2] == "exact (!)"
         evil = next(r for r in rows if "s.txt" in r[4])
         assert evil[2] == "exact (stale)"
         assert "\x1b" not in evil[4] and "‮" not in evil[4]

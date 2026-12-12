@@ -56,6 +56,8 @@ class RestorePlan:
     fresh: bool = False  # apply_plan must create root itself and fail if it exists
     claude_dir: Path | None = None  # re-checked by apply_plan
     root_id: tuple[int, int] | None = None  # (st_dev, st_ino) of root at plan time, if it existed
+    # --to missing at plan time: its nearest existing ancestor and that dir's (st_dev, st_ino)
+    anchor: tuple[Path, tuple[int, int]] | None = None
 
 
 WRITES = (Action.CREATE, Action.OVERWRITE)
@@ -324,7 +326,24 @@ def plan_restore(
         st = os.stat(root) if in_place else os.lstat(root)
         if stat.S_ISDIR(st.st_mode):
             root_id = (st.st_dev, st.st_ino)
-    return RestorePlan(root, in_place, final, fresh=fresh, claude_dir=claude_dir, root_id=root_id)
+    anchor = None
+    if not in_place and not fresh and root_id is None:
+        anchor = _anchor(root)
+    return RestorePlan(
+        root, in_place, final, fresh=fresh, claude_dir=claude_dir, root_id=root_id, anchor=anchor
+    )
+
+
+def _anchor(root: Path) -> tuple[Path, tuple[int, int]] | None:
+    """Nearest existing ancestor of a missing root (followed: the user chose that path)."""
+    p = root.parent
+    while not os.path.lexists(p) and p != p.parent:
+        p = p.parent
+    try:
+        st = os.stat(p)
+    except OSError:
+        return None
+    return (p, (st.st_dev, st.st_ino)) if stat.S_ISDIR(st.st_mode) else None
 
 
 def skip_partials(items: list[PlannedWrite]) -> list[PlannedWrite]:
@@ -437,21 +456,97 @@ def _overwrite(parent: int | str, name: str, data: bytes, ts: str) -> None:
         raise
 
 
+_IN_CLAUDE = "it is inside the claude dir"
+
+
+def _refuse_in_claude(fd: int | None, path: Path, claude_dir: Path | None) -> None:
+    """Raise if the opened dir is at/under claude_dir: by (st_dev, st_ino) walking '..' up
+    from fd, so no symlink or rename can hide it; by real path where there is no fd."""
+    if claude_dir is None:
+        return
+    if _at_or_under(path, claude_dir):
+        raise OSError(_IN_CLAUDE)
+    if fd is None:
+        return
+    try:
+        cst = os.stat(claude_dir)
+    except OSError:
+        return  # nothing there to protect
+    top = (cst.st_dev, cst.st_ino)
+    cur = os.dup(fd)
+    try:
+        st = os.fstat(cur)
+        while (st.st_dev, st.st_ino) != top:
+            nxt = os.open("..", os.O_RDONLY | _O_DIRECTORY | _O_CLOEXEC, dir_fd=cur)
+            os.close(cur)
+            cur = nxt
+            up = os.fstat(cur)
+            if (up.st_dev, up.st_ino) == (st.st_dev, st.st_ino):
+                return  # reached /
+            st = up
+    except PermissionError:
+        return  # shortcut: unreadable ancestor; the real-path check above still ran
+    finally:
+        os.close(cur)
+    raise OSError(_IN_CLAUDE)
+
+
+def _open_missing_to(plan: RestorePlan) -> int | None:
+    """Create a --to root that was missing at plan time: open the planned ancestor, check it
+    is the same dir and not in the claude dir, then create the rest without following links."""
+    if plan.anchor is None:
+        raise OSError("no existing parent folder")
+    anchor, anchor_id = plan.anchor
+    names = plan.root.relative_to(anchor).parts
+    if not _HAS_DIR_FD:
+        st = os.stat(anchor)
+        if (st.st_dev, st.st_ino) != anchor_id:
+            raise OSError("parent folder changed since planning")
+        _refuse_in_claude(None, anchor, plan.claude_dir)
+        _walk_lstat(anchor, names)
+        return None
+    afd = os.open(anchor, os.O_RDONLY | _O_DIRECTORY | _O_CLOEXEC)
+    try:
+        st = os.fstat(afd)
+        if (st.st_dev, st.st_ino) != anchor_id:
+            raise OSError("parent folder changed since planning")
+        _refuse_in_claude(afd, anchor, plan.claude_dir)
+        return _walk_dir_fd(afd, names)
+    finally:
+        os.close(afd)
+
+
 def _open_root(plan: RestorePlan) -> int | None:
     """Create/open the root once. Its last component is never followed as a symlink
     (except a --project folder in place), and it must still be the directory planned."""
+    fd = _open_root_unchecked(plan)
+    try:
+        _refuse_in_claude(fd, plan.root, plan.claude_dir)
+    except BaseException:
+        if fd is not None:
+            os.close(fd)
+        raise
+    return fd
+
+
+def _open_root_unchecked(plan: RestorePlan) -> int | None:
     root = plan.root
-    if plan.fresh or not plan.in_place:
+    if plan.fresh:
         os.makedirs(root.parent, exist_ok=True)
-        if plan.fresh:
-            if _is_link(os.lstat(root.parent)):
-                raise OSError(f"{root.parent.name} is a symlink")
-            os.mkdir(root)  # fails if it exists
-        else:
-            with contextlib.suppress(FileExistsError):
-                os.mkdir(root)
-    elif not os.path.isdir(root):
-        raise FileNotFoundError(f"--project folder not found: {root}")
+        if _is_link(os.lstat(root.parent)):
+            raise OSError(f"{root.parent.name} is a symlink")
+        os.mkdir(root)  # fails if it exists
+    elif plan.in_place:
+        if not os.path.isdir(root):
+            raise FileNotFoundError(f"--project folder not found: {root}")
+    elif plan.root_id is None:
+        fd = _open_missing_to(plan)
+        if fd is not None or _HAS_DIR_FD:
+            return fd
+        st = os.lstat(root)
+        if _is_link(st) or not stat.S_ISDIR(st.st_mode):
+            raise OSError("output folder is not a plain directory")
+        return None
     if _HAS_DIR_FD:
         flags = os.O_RDONLY | _O_DIRECTORY | _O_CLOEXEC | (0 if plan.in_place else _O_NOFOLLOW)
         fd = os.open(root, flags)
