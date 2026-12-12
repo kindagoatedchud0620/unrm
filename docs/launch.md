@@ -1,6 +1,6 @@
 # Launch drafts (NOT posted)
 
-Drafts only. Before posting, fill the `{{…}}` numbers from a fresh `unrm verify` / bench run and re-check every claim against the README.
+Drafts only. Numbers measured 2026-12-11 (575 checked, 99.5% exact, 99.6% full-source, list 1.8 s). Re-measure and re-check every claim against the README before posting.
 
 ## Show HN
 
@@ -19,7 +19,7 @@ unrm reads those logs (read-only, no network) and replays each file's history. T
 
 It labels every result honestly. "Exact" means every byte is known. "Partial" means only some lines are known, from ranged Reads, and partial files are written only on request with a `.unrm-partial` suffix. "Unknown" or "stale" means something unrm can't replay (a script, a formatter, `git pull`) changed the file later. By default it never overwrites anything.
 
-On my own ~30 days of logs, `unrm verify` checked {{CHECKED}} files that are still on disk. The rebuild matched the current file byte for byte for {{EXACT_PCT}} of them ({{FULL_SOURCE_PCT}} for full-content sources). That's one machine, not a guarantee. `unrm verify` measures it on yours.
+On my own ~30 days of logs, `unrm verify` checked 575 files that are still on disk. The rebuild matched the current file byte for byte for 99.5% of them (99.6% for full-content sources). That's one machine, not a guarantee. `unrm verify` measures it on yours.
 
 Limits: it only knows files Claude touched, and only while the logs exist. Claude Code deletes sessions after `cleanupPeriodDays` (default 30), so raise that setting if you want a longer safety net.
 
@@ -29,7 +29,7 @@ Install: `uv tool install unrm` or `pipx install unrm`. MIT licensed.
 
 /rewind can't undo rm. unrm can, for any file Claude Code wrote, edited or read.
 
-It rebuilds files from Claude Code's own local logs, read-only and with no network. On one dev's ~30 days of logs, {{EXACT_PCT}} of checked files rebuilt byte-for-byte.
+It rebuilds files from Claude Code's own local logs, read-only and with no network. On one dev's ~30 days of logs, 99.5% of checked files rebuilt byte-for-byte.
 
 uvx unrm
 
@@ -54,6 +54,6 @@ What it can't do:
 - recover anything after Claude Code deletes old sessions (`cleanupPeriodDays`, default 30; you can raise it in ~/.claude/settings.json)
 - replay changes made by scripts, formatters or `git pull`. Those files are marked unknown/stale, and unrm restores only the last state it knows exactly.
 
-On my ~30 days of logs: {{CHECKED}} files checked, {{EXACT_PCT}} byte-for-byte matches, and `unrm list` took {{LIST_SECONDS}} s. Your numbers will differ.
+On my ~30 days of logs: 575 files checked, 99.5% byte-for-byte matches, and `unrm list` took 1.8 s. Your numbers will differ.
 
 `uv tool install unrm` / `pipx install unrm`. MIT. Feedback and bug reports welcome. Please don't paste real transcript content into issues.

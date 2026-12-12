@@ -142,7 +142,7 @@ A restore uses the newest exact version, or the newest partial one if there is n
 
 ## Accuracy
 
-On one developer's machine, with about 30 days of real Claude Code logs, `unrm verify` checked **{{CHECKED}}** files. For **{{EXACT_PCT}}** of them, the rebuilt bytes matched the file on disk exactly. Counting only full-content sources (Write, whole-file Read, file-history, quoted heredoc), the figure is **{{FULL_SOURCE_PCT}}**. `unrm list` took **{{LIST_SECONDS}}** s (warm, median of 5 runs).
+On one developer's machine, with about 30 days of real Claude Code logs, `unrm verify` checked **575** files. For **99.5%** of them (572 of 575), the rebuilt bytes matched the file on disk exactly. The 3 mismatches were files changed outside Claude Code after its last logged write. Counting only full-content sources (Write, whole-file Read, file-history, quoted heredoc), the figure is **99.6%**. `unrm list` took **1.8** s (warm, median of 5 runs, over 475 transcripts / ~770 MB of logs, Apple Silicon Mac). Measured 2026-12-11 with v0.1.0.
 
 What this measures: byte-for-byte equality between unrm's rebuild and the current disk, for files that still exist and whose newest state Claude logged as exact. Files whose newest state is unknown, partial or binary are skipped and not counted. It is one machine's logs, not a guarantee for yours. Run `unrm verify` to measure your own.
 
