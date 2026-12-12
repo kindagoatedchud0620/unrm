@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 import typer
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from typer.testing import CliRunner
 
 from unrm.cli import commands as cli
@@ -483,3 +485,28 @@ def test_claude_config_dir_env_is_default(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "nowhere"))
     res = CliRunner().invoke(app, ["doctor"])
     assert "nowhere" in res.output
+
+
+# --- round 2: RT-11, 21, 22, 26 -------------------------------------------------
+
+_OUT_OF_RANGE = ["99999999999d", "999999999h", "0001-01-01T00:00:00+14:00",
+                 "9999-12-31T23:59:59-14:00", "0001-01-01", "9999-12-31"]  # fmt: skip
+
+
+@pytest.mark.parametrize("t", _OUT_OF_RANGE)
+def test_parse_time_out_of_range_is_bad_parameter(env, t: str) -> None:
+    for args in (["restore", "/", "--at", t, "--dry-run"], ["list", "--since", t]):
+        r = run(*args)
+        assert r.exit_code == 2, r.output
+        assert isinstance(r.exception, SystemExit), r.exception
+        assert "out of range" in r.output and "Traceback" not in r.output
+
+
+@settings(max_examples=500)
+@given(s=st.text())
+def test_parse_time_total(s: str) -> None:
+    try:
+        dt = parse_time(s)
+    except typer.BadParameter:
+        return
+    assert isinstance(dt, datetime) and dt.tzinfo is not None

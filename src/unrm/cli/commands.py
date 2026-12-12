@@ -88,18 +88,26 @@ def parse_time(value: str | None, now: datetime | None = None) -> datetime | Non
     if value is None:
         return None
     s = value.strip()
-    m = _REL.match(s)
-    if m:
-        now = now or datetime.now(timezone.utc)
-        return now - timedelta(**{_UNITS[m.group(2)]: int(m.group(1))})
     try:
-        dt = datetime.fromisoformat(s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s)
-    except ValueError:
+        m = _REL.match(s)
+        if m:
+            now = now or datetime.now(timezone.utc)
+            dt = now - timedelta(**{_UNITS[m.group(2)]: int(m.group(1))})
+        else:
+            dt = datetime.fromisoformat(s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s)
+            if dt.tzinfo is None:
+                dt = dt.astimezone()  # naive = local time
+            dt = dt.astimezone(timezone.utc)
+    except OverflowError:
+        raise typer.BadParameter(f"time out of range: {value!r}") from None
+    except ValueError as e:
+        if "range" in str(e) or "must be in" in str(e):
+            raise typer.BadParameter(f"time out of range: {value!r}") from None
         msg = f"can't read time {value!r}: use ISO-8601, YYYY-MM-DD or 3h/2d"
         raise typer.BadParameter(msg) from None
-    if dt.tzinfo is None:
-        dt = dt.astimezone()  # naive = local time
-    return dt.astimezone(timezone.utc)
+    if not 2 <= dt.year <= 9998:  # margin so later +/- a day can't overflow
+        raise typer.BadParameter(f"time out of range: {value!r}")
+    return dt
 
 
 def _iso(dt: datetime | None) -> str | None:
