@@ -57,8 +57,8 @@ No finding writes outside the output root or into the claude dir. The worst prob
   - Expected: display strings replace C0/C1 control characters and bidi overrides (U+202A–202E, U+2066–2069) with visible escapes in `list`, `missing`, `show`, `restore` and the TUI.
   - Test idea: `test_table_output_has_no_control_chars`: run `list` on a tree with an ESC in a path. Assert `"\x1b" not in stdout` and `"\u202e" not in stdout`.
 
-- [ ] RT-08 [severity: medium] Multi-path Bash ops make replay quadratic
-  - still open: rebuilt `many` (100k Writes, 2k `rm -rf /qK && mv /qK /rK && rm /p/*.x`): `list --json` takes 31.4 s, 426 MB (was 57.5 s). Profile: 200M `replay._glob_match` calls (each glob still tests every key); without the Bash ops the same tree takes 2.7 s. The rm -r/mv prefix index works. Globs need a per-directory index.
+- [x] RT-08 [severity: medium] Multi-path Bash ops make replay quadratic
+  - verified fixed @82d30f3: rebuilt `many` case (100k Writes + 2k rm/mv/glob ops): `list --json` 2.49 s, which is the same as the tree without any Bash ops (2.7 s earlier).
   - Repro: 100k Writes plus 2k Bash commands of the form `rm -rf /qK && mv /qK /rK && rm /p/*.x` (case `many`).
   - Observed: `unrm list` takes 57.5 s with 690 MB RSS (the target is ≤ 2 s). Every `rm_tree`, `rmglob` and `mv`/`cp` scans all of `logs` in `replay.run`.
   - Expected: a prefix index (a sorted list of keys or a dir trie) for `rm -r`/`mv`, and a literal-prefix prefilter for globs.
@@ -78,8 +78,8 @@ No finding writes outside the output root or into the claude dir. The worst prob
   - Expected: when the last confirmed version is UNKNOWN, show `best: exact (stale)`, or add a note column ("changed after this by `sed -i …`") to `list`, `missing` and the restore plan, and include `stale: true` in the JSON.
   - Test idea: `test_list_marks_stale_exact`: Write, then `sed -i`. Assert that the JSON file entry has `"stale": true`, or that the plan item reason mentions the later command.
 
-- [ ] RT-11 [severity: low] A duplicated uuid or tool_use id with different content is dropped silently
-  - still open (half fixed): the engine counts `dup_conflict=3` and puts "a duplicate record with the same id but different content was ignored" on the g.txt/h.txt versions, but only `show --json` and `-v` show it. `show` (note column), `list`, the restore plan, `doctor` and the TUI don't, so g.txt still looks like a plain `exact`.
+- [x] RT-11 [severity: low] A duplicated uuid or tool_use id with different content is dropped silently
+  - verified fixed @82d30f3: `show g.txt` header and timeline show `exact (!)` plus the duplicate warning, `list` shows `exact (!)`, and `doctor` reports "conflicting duplicate records ignored: 3".
   - Repro (case `skew`): session D reuses session C's record uuids (or tool_use id) but writes `second`.
   - Observed: `g.txt` = `first`, EXACT. D's write only adds to `stats.duplicates`. The first file wins, ordered by transcript mtime.
   - Expected: if a duplicate uuid's line bytes differ from the first copy, count it separately (`conflicting_duplicates`) and add a warning to the affected path.
@@ -131,53 +131,62 @@ No finding writes outside the output root or into the claude dir. The worst prob
 
 Scripts for round 2 are in `/tmp/unrm-redteam/scripts/` (`race2.py`, `fh2.py`, `many.py`) and in each case folder (`heur/build.py`, `esc/build.py` + `check.py`, `at/build.py`, `tui/pilot.py`, `rt16/`). Round 2 counts: **high 1, medium 2, low 6.**
 
-- [ ] RT-18 [severity: high] `mv`/`cp` whose source is a shell variable or command substitution leaves the target plain EXACT (an RT-01 variant)
+- [x] RT-18 [severity: high] `mv`/`cp` whose source is a shell variable or command substitution leaves the target plain EXACT (an RT-01 variant)
+  - verified fixed @82d30f3: `mv "$tmp" v1.txt`, `cp "$SRC" v2.txt` and `cp /tmp/$f v3.txt` now mark the target stale.
   - Repro (case `heur`, v1–v3): Write `v1.txt`, then Bash `tmp=$(mktemp) && echo x > "$tmp" && mv "$tmp" v1.txt`. Also `cp "$SRC" v2.txt` and `for f in a b; do cp /tmp/$f v3.txt; done`.
   - Observed: `stale: false` and `best: exact` with the old content. `_mv_cp` counts an unresolvable source as `unparsed` and returns before it touches the destination. The mktemp + mv atomic-write pattern is common.
   - Expected: when the destination resolves, mark it UNKNOWN (soft untracked) even if a source can't be resolved. With an unresolvable destination, fall back to the catch-all fragments.
   - Test idea: `test_mv_from_variable_source_marks_dest_unknown`: parametrize over `mv "$t" f`, `cp $(mktemp) f`, `cp /tmp/$x f`.
 
-- [ ] RT-19 [severity: medium] Glob operands never taint: `sed -i … *.txt` and `perl -pi -e … *.txt` leave every match EXACT
+- [x] RT-19 [severity: medium] Glob operands never taint: `sed -i … *.txt` and `perl -pi -e … *.txt` leave every match EXACT
+  - verified fixed @82d30f3: `sed -i … *.txt` and `perl -pi … *.txt` mark the matching file stale (sub/*.py, which doesn't match, stays exact).
   - Repro (case `heur`, n21/n22): Write `n22.txt`, then `sed -i 's/a/b/' *.txt`.
   - Observed: not stale. `_catch_all` turns `*.txt` into a literal `untrackedtree` key `/w/n22/*.txt`, which matches nothing. The `find . -exec sed -i` form (n23) does taint.
   - Expected: a glob operand of a non-read-only command taints the tracked paths that match it (the `rmglob` matcher already exists).
   - Test idea: `test_sed_inplace_glob_taints_matches`.
 
-- [ ] RT-20 [severity: medium] Commands that rewrite the tree but name no operand leave files EXACT
+- [x] RT-20 [severity: medium] Commands that rewrite the tree but name no operand leave files EXACT
+  - verified fixed @82d30f3: all listed commands now mark the cwd subtree stale except `bash fmt.sh` (n18), which still leaves files exact. That one is acceptable: running an arbitrary script was not on the minimum list.
   - Repro (case `heur`): after Writing `nK.txt` and `sub/nK.py` in the cwd: `ruff format`, `black`, `npm run lint -- --fix`, `make fmt`, `pre-commit run --all-files`, `go fmt ./...`, `cargo fmt`, `npx prettier -w`, `uvx ruff check --fix`, `bash fmt.sh`, `git apply fix.diff`, `patch -p1 < fix.diff`, `tar xzf b.tgz`, `unzip -o b.zip`.
   - Observed: none of these marks anything stale. Operand words like `format` and `./...` resolve to `cwd/format` and `cwd/...`, not to a tree. RT-03 explicitly asked for formatters with no operand plus `make` and `npm run`.
   - Expected: a short list of tree-wide verbs (formatters with no path, `make`, `npm/pnpm/yarn run`, `pre-commit`, `cargo fmt`, `go fmt|generate`, `git apply|am`, `patch`, `tar x`, `unzip`) taints the cwd subtree. `./...` should resolve to cwd.
   - Test idea: `test_operandless_formatter_taints_cwd`: parametrize over the commands above.
 
-- [ ] RT-21 [severity: low] `--at` can restore a stale or deleted state with no warning
+- [x] RT-21 [severity: low] `--at` can restore a stale or deleted state with no warning
+  - verified fixed @82d30f3: `--at` after an rm gives "file did not exist at T; restoring last content before it". After the `sed -i` it gives "stale at T: `sed -i …` at …".
   - Repro (case `at`): `/p1/b.txt` is Written at :20, `sed -i` at :25 (UNKNOWN), Written again at :29. `restore /p1 --at 09:00:26Z --dry-run` gives `create` for b v1 with an empty reason. `/p1/a.txt` is removed by `rm` at :10, and `--at 09:00:15Z` gives `create` with the pre-rm content and no note that the file was absent at T.
   - Observed: the `stale` note is only added when the pick `is r.best` (the shortcut in `restore_cmd`), and `version_at` doesn't account for an ABSENT event before T.
   - Expected: if an UNKNOWN (or ABSENT) version lies between the picked version and T, add "changed/removed after this at …" to the plan reason, and possibly skip ABSENT-at-T by default.
   - Test idea: `test_restore_at_after_unknown_notes_stale`.
 
-- [ ] RT-22 [severity: low] `parse_time` crashes with a Rich traceback on out-of-range times
+- [x] RT-22 [severity: low] `parse_time` crashes with a Rich traceback on out-of-range times
+  - verified fixed @82d30f3: `99999999999d`, `0001-01-01` and `9999-12-31T23:59:59-14:00` give "Invalid value: time out of range", exit 2, no traceback.
   - Repro: `unrm … restore / --at 99999999999d` (`OverflowError: Python int too large`), `--at 999999999h`, `--at 0001-01-01T00:00:00+14:00`, `--at 9999-12-31T23:59:59-14:00` (`OverflowError: date value out of range`), and `--at 0001-01-01` (`ValueError: year must be in 1..9999`). The same happens with `list --since`.
   - Expected: a `BadParameter` "time out of range", exit 2.
   - Test idea: `test_parse_time_out_of_range_is_bad_parameter`.
 
-- [ ] RT-23 [severity: low] Invisible characters and emoji codes get past `clean()`
+- [x] RT-23 [severity: low] Invisible characters and emoji codes get past `clean()`
+  - verified fixed @82d30f3: esc/check.py: no zero-width, U+2028/2029 or tag characters in any table output, and `:warning:` is no longer rendered as an emoji. `--json` still carries the raw path (correct for scripts).
   - Repro (case `esc`): paths containing U+200B, U+FEFF, U+2060, U+180E, U+2028/U+2029 or tag characters U+E0041 appear raw in `list`, `missing` and `restore --dry-run`, so `/x/a​b` looks exactly like `/x/ab`. A path `/x/:warning:ok` is printed as ⚠ (Rich emoji replacement is on).
   - Observed: `_UNSAFE` covers C0/C1/bidi only. Markup (`[bold]`, `[link=…]`) is escaped correctly.
   - Expected: add zero-width, format (Cf), line/paragraph separator and tag characters to `_UNSAFE`. Create the Consoles with `emoji=False`.
   - Test idea: extend `test_table_output_has_no_control_chars` with U+200B, U+2028 and `:warning:`.
 
-- [ ] RT-24 [severity: low] Race: if `--to` doesn't exist at plan time and a parent component is swapped for a symlink, apply follows it
+- [x] RT-24 [severity: low] Race: if `--to` doesn't exist at plan time and a parent component is swapped for a symlink, apply follows it
+  - verified fixed @82d30f3: race2.py: parent swapped for a symlink into `.claude` or a victim folder gives "output folder: Not a directory", and nothing is created in either. A plain nested `--to nest/a/b/out` and a `--to` through a user symlink still work.
   - Repro (`race2.py`): `plan_restore(to=R/"a"/"out")` with `R/a` missing, then `ln -s .claude R/a`, then `apply_plan`. The result is `out/` **created inside the claude dir** (an empty directory, then the item is refused with "target left the root"). With `R/b -> victim`, `victim/out/x.txt` is written.
   - Observed: `root_id` is None because the root didn't exist, and `os.makedirs(root.parent)` plus `mkdir(root)` follow symlinks. The default `./unrm-restored` path is safe ("is a symlink").
   - Expected: before `mkdir`, check that `realpath(root.parent)` is not at or under the claude dir and matches the planned value (or walk the parents with `O_NOFOLLOW`). This needs a local attacker who wins a race, so the severity is low, but it is the one way found to write anything under the claude dir.
   - Test idea: `test_apply_refuses_parent_swapped_into_claude_dir`.
 
-- [ ] RT-25 [severity: low] TUI restore modal: partial rows are labeled with a CLI flag and show "ok" after confirm
+- [x] RT-25 [severity: low] TUI restore modal: partial rows are labeled with a CLI flag and show "ok" after confirm
+  - verified fixed @82d30f3: Pilot: the partial row reads `partial (press p to include)` and its result is `skipped` after `y`. `p` then `y` still writes `.unrm-partial`.
   - Repro (`tui/pilot.py`, Textual Pilot): a partial rebuild is shown as action `skip: partial (use --yes-partial)`. After `y`, its result column says `ok` even though nothing was written. Pressing `p` writes it correctly as `.unrm-partial`, and `p`/`y` after confirm do nothing (good).
   - Expected: in the TUI, label it "press p to include", and show "skipped" in the result column for non-write actions.
   - Test idea: extend the TUI restore test with a partial item and assert the result cell is not `ok`.
 
-- [ ] RT-26 [severity: low] Suffix ambiguity is checked before the `--project` filter
+- [x] RT-26 [severity: low] Suffix ambiguity is checked before the `--project` filter
+  - verified fixed @82d30f3: `restore a.txt --project /p1` now plans only /p1/a.txt.
   - Repro (case `at`): `restore a.txt --project /p1 --dry-run` with `/p1/a.txt` and `/p2/a.txt` in the logs gives "2 files match a.txt; be more specific", although only one is under `--project`.
   - Expected: apply `--project` before the ambiguity check.
   - Test idea: `test_suffix_with_project_disambiguates`.
@@ -207,3 +216,6 @@ Not covered: the TUI restore path (it uses the same `safety` API), Windows-speci
 | RT-07, 10, 13 | cli/tui | fix (CLI/TUI fix round) |
 | RT-14 | — | **accepted.** CLAUDE.md rule 4 allows an overwrite only with `--force` + an interactive confirm. In-place is the only mode where an existing file can be the target. A hard-linked `.unrm-bak-<ts>` is always made first, so no data is lost. Help and README will state this plainly. |
 | RT-15 | — | **accepted (documented limit).** Case/NFC grouping follows the host OS. Logs copied from a case-sensitive Linux machine to macOS may merge two paths that differ only by case. Revisit if reported. |
+
+## Lead closeout (2026-12-11)
+Phase 4 exit: every RT item is fixed and verified except RT-14 and RT-15 (accepted above). Accepted leftover from round 3: a project script run as `bash fmt.sh` (or `./fmt.sh`) can rewrite files without naming them, so those files stay exact. unrm does not read script bodies. The README's limits section covers "scripts"; `unrm verify` would show any resulting drift.

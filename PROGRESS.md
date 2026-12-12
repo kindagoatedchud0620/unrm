@@ -1,19 +1,18 @@
 # unrm progress
 
-**Phase:** 4 — Verify, round 2 (red-team + verifier re-checking @0eb681c)
+**Phase:** GATE 2 — waiting for the user's OK before creating the GitHub repo, pushing, or publishing.
 
 ## Done
 - Phases 0–3: skeleton, recon, design (Gate 1 approved), fixtures, engine, CLI + safety, TUI.
-- Phase 4 round 1: red-team (17 items), verifier (8 mismatches explained), fresh-eyes (22 items).
-- Fix rounds: engine ×2, CLI/TUI ×1, all merged. RT-14/RT-15 accepted with reasons (docs/review/red-team.md).
-- Lead fixes: UNC canon idempotence, same-second restore roots, CLAUDE_CONFIG_DIR default,
-  retention default 30 verified in Claude Code docs, design doc superseded text marked.
-- Phase 5 prep: CI matrix + trusted-publishing release workflow (written, not run), release smoke test.
-- 309 tests green; ruff + mypy clean.
-- Real-log numbers (engine round 2): verify 99.19% (491 checked), stale_match 215; `list --json` 1.84 s median.
+- Phase 4: 3 review rounds (red-team, verifier, fresh-eyes) and 5 fix rounds. All RT items fixed except
+  RT-14/RT-15 (accepted, with reasons); every verify mismatch explained.
+- Phase 5: README (measured numbers), CHANGELOG, demo tape (fixture data, not rendered),
+  launch drafts (not posted), CI matrix, trusted-publishing release workflow (not run).
+- 352 tests green; ruff + mypy clean.
 
-## Next
-- Close remaining review items → Phase 5: README, demo tape, CHANGELOG, launch drafts → GATE 2.
+## Measured (2026-12-11, real logs, read-only)
+- verify: 572/575 exact = 99.5%; full-content sources 555/557 = 99.6%; 3 mismatches = files changed outside Claude Code.
+- `unrm list --json` warm median 1.76 s (target ≤ 2.0 s; rival CFR list-files 2.93 s on the same logs earlier).
 
-## Blockers
-- none
+## Blockers (need the user)
+- GitHub owner/repo name, copyright holder name, vhs install for the GIF, PyPI trusted-publisher setup.
