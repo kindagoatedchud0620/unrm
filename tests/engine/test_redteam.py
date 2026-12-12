@@ -250,7 +250,7 @@ def test_many_multi_path_ops_scale(tmp_path: Path) -> None:
     proj = tmp_path / ".claude" / "projects" / "p"
     proj.mkdir(parents=True)
     out = []
-    for i in range(20_000):
+    for i in range(100_000):
         p = f"/w/d{i % 50}/f{i}.txt"
         out.append(
             {
@@ -276,7 +276,8 @@ def test_many_multi_path_ops_scale(tmp_path: Path) -> None:
             }
         )
     for i in range(2_000):
-        cmd = f"rm -rf /q{i} && mv /w/d{i % 50}/none{i} /w/r{i}/ && rm /w/d{i % 50}/*.x"
+        d = f"/w/d{i % 50}"
+        cmd = f"rm -rf /q{i} && mv {d}/none{i} /w/r{i}/ && rm {d}/*.x && sed -i s/a/b/ /w/*/f{i}.md"
         out.append(
             {
                 "type": "assistant",
@@ -305,7 +306,7 @@ def test_many_multi_path_ops_scale(tmp_path: Path) -> None:
     t0 = time.perf_counter()
     idx = api.scan(tmp_path / ".claude")
     assert time.perf_counter() - t0 < 5
-    assert len(idx.files) == 20_000
+    assert len(idx.files) == 100_000
 
 
 # RT-09 ---------------------------------------------------------------------------------

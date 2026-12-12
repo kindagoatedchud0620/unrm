@@ -11,11 +11,10 @@ from __future__ import annotations
 import os
 import re
 import stat
-from bisect import bisect_left, insort
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
-from fnmatch import fnmatchcase
+from fnmatch import translate
 from pathlib import Path
 from typing import Any
 
@@ -230,11 +229,8 @@ def step(state: State, ev: Ev) -> tuple[State, list[Draft]]:
     return UNKNOWN, [Draft(UNKNOWN, ev, src, ev.note, w)]
 
 
-def _glob_match(pattern: str, key: str, recursive: bool) -> bool:
-    pp, kp = pattern.split("/"), key.split("/")
-    if len(kp) < len(pp) or (len(kp) > len(pp) and not recursive):
-        return False
-    return all(fnmatchcase(k, p) for k, p in zip(kp, pp, strict=False))
+def _join(node: str, part: str) -> str:
+    return node + part if node.endswith("/") else f"{node}/{part}"
 
 
 def _looks_like_file(path: str) -> bool:
@@ -252,12 +248,47 @@ def run(events: Iterable[Ev]) -> dict[str, PathLog]:
     """Global replay in merged order. Multi-path ops (rm -r, globs, mv, cp) expand here
     against the paths tracked at that moment."""
     logs: dict[str, PathLog] = {}
-    keys: list[str] = []  # sorted group keys: prefix lookups without scanning every path
+    # RT-08: directory key -> child keys, so a subtree or a glob only visits what it can match
+    kids: dict[str, set[str]] = {}
+
+    def index(gk: str) -> None:
+        while gk != "/" and "/" in gk:
+            parent = gk[: gk.rindex("/")] or "/"
+            have = kids.get(parent)
+            if have is not None:
+                have.add(gk)
+                return
+            kids[parent] = {gk}
+            gk = parent
+
+    def below(nodes: list[str]) -> list[str]:
+        out: list[str] = []
+        stack = [c for n in nodes for c in kids.get(n, ())]
+        while stack:
+            n = stack.pop()
+            if n in logs:
+                out.append(n)
+            stack += kids.get(n, ())
+        return out
 
     def subtree(pk: str, self_too: bool = True) -> list[str]:
-        lo = pk.rstrip("/") + "/"
-        out = keys[bisect_left(keys, lo) : bisect_left(keys, lo[:-1] + "0")]  # "0" follows "/"
+        pk = pk.rstrip("/") or "/"
+        out = sorted(below([pk]))
         return [pk, *out] if self_too and pk in logs else out
+
+    def glob_hits(pk: str, recursive: bool) -> list[str]:
+        parts = pk.split("/")
+        nodes = ["/" if parts[0] == "" else parts[0]]
+        for part in parts[1:]:
+            if not part:
+                continue
+            if _GLOB.search(part):
+                m = re.compile(translate(part)).match
+                nodes = [c for n in nodes for c in kids.get(n, ()) if m(c[c.rindex("/") + 1 :])]
+            else:
+                nodes = [c for c in (_join(n, part) for n in nodes) if c in kids or c in logs]
+        hits = [n for n in nodes if n in logs] + (below(nodes) if recursive else [])
+        return sorted(set(hits))
 
     def apply(path: str, ev: Ev) -> None:
         gk = group_key(path)
@@ -266,7 +297,7 @@ def run(events: Iterable[Ev]) -> dict[str, PathLog]:
             if ev.soft:
                 return
             log = logs[gk] = PathLog(path)
-            insort(keys, gk)
+            index(gk)
         log.display = path
         log.evs.append(ev)
         prev = log.state
@@ -313,10 +344,7 @@ def run(events: Iterable[Ev]) -> dict[str, PathLog]:
             if k.endswith("_tree"):
                 hits = subtree(pk) if recursive else [pk] if pk in logs else []
             else:
-                parts = pk.split("/")
-                lit = next((i for i, x in enumerate(parts) if _GLOB.search(x)), len(parts))
-                pool = subtree("/".join(parts[:lit]) or "/", False) if lit > 1 else keys
-                hits = [g for g in pool if _glob_match(pk, g, recursive)]
+                hits = glob_hits(pk, recursive)
             kind = "rm" if k.startswith("rm") else "unknown"
             for g in hits:
                 apply(logs[g].display, derived(ev, kind, logs[g].display))
