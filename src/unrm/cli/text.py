@@ -5,28 +5,34 @@ from __future__ import annotations
 import os
 import re
 import sys
+import unicodedata
 from datetime import datetime
 
 from unrm.engine.api import FileRecord, Version
 
-# C0, DEL, C1, bidi marks/embeddings/overrides/isolates, Arabic letter mark
-_UNSAFE = re.compile("[\x00-\x1f\x7f-\x9f؜‎‏‪-‮⁦-⁩]")
-_UNSAFE_TEXT = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f؜‎‏‪-‮⁦-⁩]")
+# Anything outside printable ASCII is checked by category: Cc (C0/C1), Cf (bidi, zero-width,
+# BOM, tag chars), Cs (lone surrogates), Zl/Zp (line/paragraph separators) become escapes.
+_NON_ASCII = re.compile("[^\x20-\x7e]")
+_NON_ASCII_TEXT = re.compile("[^\x20-\x7e\n\t]")
+_HIDDEN = frozenset(("Cc", "Cf", "Cs", "Zl", "Zp"))
 
 
 def _vis(m: re.Match[str]) -> str:
-    o = ord(m.group())
-    return f"\\x{o:02x}" if o < 0x100 else f"\\u{o:04x}"
+    ch = m.group()
+    if unicodedata.category(ch) not in _HIDDEN:
+        return ch
+    o = ord(ch)
+    return f"\\x{o:02x}" if o < 0x100 else f"\\u{o:04x}" if o < 0x10000 else f"\\U{o:08x}"
 
 
 def clean(s: str) -> str:
-    """One-line display form: control and bidi characters become visible escapes."""
-    return _UNSAFE.sub(_vis, s)
+    """One-line display form: control, format and invisible characters become escapes."""
+    return _NON_ASCII.sub(_vis, s)
 
 
 def clean_text(s: str) -> str:
     """Multi-line display form (diffs): keeps newlines and tabs, drops CR before LF."""
-    return _UNSAFE_TEXT.sub(_vis, s.replace("\r\n", "\n"))
+    return _NON_ASCII_TEXT.sub(_vis, s.replace("\r\n", "\n"))
 
 
 def local_ts(dt: datetime | None) -> str:

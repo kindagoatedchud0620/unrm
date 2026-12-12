@@ -370,23 +370,33 @@ def test_skip_partials(tmp_path: Path) -> None:
 # --- RT-07: display strings ---------------------------------------------------------
 
 _FORBIDDEN = {*map(chr, range(0x20)), *map(chr, range(0x7F, 0xA0)), "؜", "‎",
-              "‏", *map(chr, range(0x202A, 0x202F)), *map(chr, range(0x2066, 0x206A))}  # fmt: skip
+              "‏", *map(chr, range(0x202A, 0x202F)), *map(chr, range(0x2066, 0x206A)),
+              *map(chr, range(0x200B, 0x2010)), *map(chr, range(0x2060, 0x2065)), "\ufeff",
+              "\u180e", "\u2028", "\u2029", "\U000e0001",
+              *map(chr, range(0xE0020, 0xE0080))}  # fmt: skip
 
 
 @settings(max_examples=500)
 @given(s=st.text(alphabet=st.one_of(st.sampled_from(sorted(_FORBIDDEN)), st.characters())))
 def test_clean_removes_control_and_bidi(s: str) -> None:
+    import unicodedata
+
     from unrm.cli.text import clean, clean_text
 
-    assert not _FORBIDDEN & set(clean(s))
-    assert not (_FORBIDDEN - {"\n", "\t"}) & set(clean_text(s))
-    if not _FORBIDDEN & set(s) and "\\" not in s:
+    def bad(c: str) -> bool:
+        return c in _FORBIDDEN or unicodedata.category(c) in ("Cc", "Cf", "Cs", "Zl", "Zp")
+
+    assert not any(map(bad, clean(s)))
+    assert not any(bad(c) for c in clean_text(s) if c not in "\n\t")
+    if not any(map(bad, s)):
         assert clean(s) == s
 
 
 @settings(max_examples=200)
 @given(
-    s=st.text(alphabet=st.one_of(st.sampled_from(sorted(_FORBIDDEN | set("[]/"))), st.characters()))
+    s=st.text(
+        alphabet=st.one_of(st.sampled_from(sorted(_FORBIDDEN | set("[]/:"))), st.characters())
+    )
 )
 def test_rendered_table_has_no_raw_controls(s: str) -> None:
     import io
@@ -402,6 +412,20 @@ def test_rendered_table_has_no_raw_controls(s: str) -> None:
     t.add_row(_e(s))
     Console(file=buf, width=200, color_system=None).print(t)
     assert not (_FORBIDDEN - {"\n"}) & set(buf.getvalue())
+
+
+@pytest.mark.parametrize("ch", ["\u200b", "\ufeff", "\u2060", "\u180e", "\u2028", "\u2029"])
+def test_clean_makes_invisible_chars_visible(ch: str) -> None:
+    from unrm.cli.text import clean, clean_text
+
+    assert clean(f"/x/a{ch}b") == f"/x/a\\u{ord(ch):04x}b"
+    assert ch not in clean_text(f"a{ch}b\n")
+
+
+def test_clean_tag_chars() -> None:
+    from unrm.cli.text import clean
+
+    assert clean("a\U000e0041b") == "a\\U000e0041b"
 
 
 def test_same_second_default_roots_get_suffix(tmp_path, monkeypatch) -> None:

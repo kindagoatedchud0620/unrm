@@ -443,6 +443,7 @@ EVIL = [
     "/x/‮gnp.exe",
     "/x/\x1b]52;c;aGk=\x07clip",
     "/x/[bold]markup[/bold]\x9b.txt",
+    "/x/a\u200bb:warning:\u2028.txt",
 ]
 
 
@@ -453,13 +454,16 @@ def test_terminal_output_has_no_control_chars(env, cmd: list[str]) -> None:
         eng.index.files[p] = record(p, [ver(p, b"z", command="\x1b[2Jcmd")])
     r = run(*cmd)
     out = r.stdout + r.stderr
-    for bad in ("\x1b", "‮", "\x07", "\x9b"):
+    for bad in ("\x1b", "‮", "\x07", "\x9b", "\u200b", "\u2028", "⚠"):
         assert bad not in out
+    assert ":warning:" in out and "\\u200b" in out
     assert "\\x1b" in out and "\\u202e" in out
     assert "[bold]markup[/bold]" in out  # Rich markup in a path is shown, not applied
     if cmd[0] == "list":
         j = run("list", "--json").stdout
         assert "‮" not in j and "\\u202e" in j and "\\u001b" in j
+        assert "\u2028" not in j and "\\u2028" in j
+        assert json.loads(j)["files"]
 
 
 def test_show_escapes_path_note_and_diff(env) -> None:

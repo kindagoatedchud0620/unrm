@@ -9,6 +9,7 @@ import os
 import re
 import shlex
 import sys
+import unicodedata
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -118,13 +119,22 @@ def _get(ctx: typer.Context) -> Ctx:
     return obj
 
 
-# C1 and bidi controls are legal raw in JSON strings; \u-escape them so `cat` is safe too
-_JSON_UNSAFE = re.compile("[\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+# C1, bidi, zero-width and other format chars are legal raw in JSON strings; \u-escape them
+# (as UTF-16 pairs above U+FFFF) so `cat` is safe too
+_JSON_UNSAFE = re.compile("[^\x00-\x7e]")
+
+
+def _json_esc(m: re.Match[str]) -> str:
+    ch = m.group()
+    if unicodedata.category(ch) not in ("Cc", "Cf", "Cs", "Zl", "Zp"):
+        return ch
+    b = ch.encode("utf-16-be", "surrogatepass")
+    return "".join(f"\\u{b[i]:02x}{b[i + 1]:02x}" for i in range(0, len(b), 2))
 
 
 def _emit_json(c: Ctx, data: Any) -> None:
     text = json.dumps(data, indent=2, ensure_ascii=False)
-    c.out.file.write(_JSON_UNSAFE.sub(lambda m: f"\\u{ord(m.group()):04x}", text) + "\n")
+    c.out.file.write(_JSON_UNSAFE.sub(_json_esc, text) + "\n")
 
 
 def _e(s: object) -> str:
@@ -759,11 +769,12 @@ def root(
         verbose=verbose,
         # piped output: don't fold long paths at 80 columns
         out=Console(
+            emoji=False,
             no_color=no_color or None,
             force_terminal=color,
             width=None if sys.stdout.isatty() else 1000,
         ),
-        err=Console(stderr=True, no_color=no_color or None, force_terminal=color),
+        err=Console(stderr=True, emoji=False, no_color=no_color or None, force_terminal=color),
     )
     ctx.obj = c
     if ctx.invoked_subcommand is not None:
