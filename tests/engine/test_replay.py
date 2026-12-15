@@ -91,7 +91,7 @@ def test_rm_tree_and_dir_mv() -> None:
             ev("full", "/d/a", ("a", None)),
             ev("full", "/d/s/b", ("b", None)),
             ev("full", "/other", ("o", None)),
-            ev("mv", None, (["/d"], "/e", None), source=Source.BASH_MV),
+            ev("mv", None, (["/d"], "/e", None, False), source=Source.BASH_MV),
             ev("rm_tree", "/e/s", True, source=Source.BASH_RM),
         ]
     )

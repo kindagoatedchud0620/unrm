@@ -2,7 +2,8 @@
 
 parse() turns one Bash tool command into file operations on canonical paths:
   ("rm", path, recursive)          ("rmglob", pattern, recursive)
-  ("mv"|"cp", srcs, dst, into)     into: True = dst is a directory, None = decide at replay
+  ("mv"|"cp", srcs, dst, into, keep)  into: True = dst is a directory, None = decide at replay
+                                   keep: -n/-i/-u/-l, an existing dst may keep its bytes
   ("heredoc", path, body, quoted)  `cat > f <<'EOF'` (only `cat`, one `>` target)
   ("untracked", path, soft)        some unknown write; soft = only matters if path is tracked
   ("tree", dir, sub)               repo-wide git `sub`: every tracked path under dir (soft)
@@ -612,6 +613,7 @@ def _mv_cp(verb: str, args: list[str], cwd: str | None, res: Parsed) -> None:
     operands: list[str] = []
     target: str | None = None
     opts = True
+    keep = False
     it = iter(args)
     for w in it:
         if opts and w == "--":
@@ -623,6 +625,14 @@ def _mv_cp(verb: str, args: list[str], cwd: str | None, res: Parsed) -> None:
         elif opts and w.startswith("-") and len(w) > 1:
             if w in ("-S", "--suffix"):  # options taking a value
                 next(it, None)
+            # SE#1: -n/-i/-u/-l may leave an existing target as it was.
+            # shortcut: a value glued to -S/-t (`-S.orig`) can match a letter and gives a needless
+            # unknown (safe direction); parse clusters if that costs real exacts
+            keep = keep or (
+                w in ("--no-clobber", "--interactive", "--link")
+                or w.startswith("--update")
+                or (w[1] != "-" and bool(set(w[1:]) & set("niul")))
+            )
         else:
             operands.append(w)
     explicit = target is not None
@@ -646,7 +656,7 @@ def _mv_cp(verb: str, args: list[str], cwd: str | None, res: Parsed) -> None:
                     res.ops.append(glob_op or ("untrackedtree", s))
         return
     into = True if (explicit or target.endswith("/") or len(srcs) > 1) else None
-    res.ops.append((verb, srcs, dst, into))
+    res.ops.append((verb, srcs, dst, into, keep))
 
 
 def _fragments(text: str) -> list[str]:

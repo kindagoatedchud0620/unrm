@@ -241,6 +241,7 @@ def _looks_like_file(path: str) -> bool:
 
 AMBIGUOUS = "moved by Bash mv; the destination may be a directory, so its new path is unknown"
 UNTRACKED_SRC = "overwritten by Bash mv/cp from an untracked file; state unknown"
+KEPT = "Bash mv/cp -n/-i/-u/-l may have left the existing file as it was; state unknown"
 SKEW = "timestamps disagree with content (an earlier-ordered edit started from this text)"
 
 
@@ -349,7 +350,7 @@ def run(events: Iterable[Ev]) -> dict[str, PathLog]:
             for g in hits:
                 apply(logs[g].display, derived(ev, kind, logs[g].display))
         elif k in ("mv", "cp"):
-            srcs, dst, into = ev.data
+            srcs, dst, into, keep = ev.data
             dk = group_key(dst)
             if into is None and subtree(dk, False):
                 into = True
@@ -373,6 +374,11 @@ def run(events: Iterable[Ev]) -> dict[str, PathLog]:
                     if g == sk and ambiguous:
                         if k == "mv":
                             apply(disp, derived(ev, "rm", disp, None, AMBIGUOUS))
+                        continue
+                    # a never-seen target may be an untouched existing file: unknown, not a copy
+                    tlog = logs.get(group_key(target))
+                    if keep and (tlog is None or tlog.state != ABSENT):
+                        apply(target, derived(ev, "unknown", target, note=KEPT))
                         continue
                     if k == "mv":
                         apply(disp, derived(ev, "rm", disp, target))

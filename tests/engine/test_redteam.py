@@ -549,3 +549,84 @@ def test_fragments_match_old_regex(s: str) -> None:
 @example("a" * 50)
 def test_hint_paths_match_old_regex(s: str) -> None:
     assert _HINT_PATH.findall(s) == OLD_HINT_PATH.findall(s)
+
+
+# fix-plan #6 (SE#1) --------------------------------------------------------------------
+
+
+def exacts(rec: api.FileRecord) -> list[bytes]:
+    return [api.content(rec, v) for v in rec.versions if v.quality is api.Quality.EXACT]
+
+
+@pytest.mark.parametrize(
+    ("flags", "kept"),
+    [
+        ("cp -n", True),
+        ("cp --no-clobber", True),
+        ("cp -i", True),
+        ("cp --interactive", True),
+        ("cp -u", True),
+        ("cp --update", True),
+        ("cp --update=older", True),
+        ("cp -l", True),
+        ("cp --link", True),
+        ("cp -rn", True),
+        ("cp -an", True),
+        ("mv -n", True),
+        ("mv --no-clobber", True),
+        ("mv -i", True),
+        ("cp", False),
+        ("mv", False),
+        ("cp -rf", False),
+        ("mv -fv", False),
+    ],
+)
+def test_no_clobber_flags_never_copy_onto_existing_target(
+    tmp_path: Path, flags: str, kept: bool
+) -> None:
+    t = Tree(tmp_path)
+    s = t.session()
+    s.write("a.txt", "alpha\n")
+    s.write("b.txt", "beta\n")
+    s.bash(f"{flags} b.txt a.txt")
+    rec = rec_of(scan(t), s.abs("a.txt"))
+    assert rec.best is not None and rec.best.quality is api.Quality.EXACT
+    if kept:
+        assert rec.versions[-1].quality is api.Quality.UNKNOWN
+        assert b"beta\n" not in exacts(rec)
+        assert api.content(rec, rec.best) == b"alpha\n"
+    else:
+        assert api.content(rec, rec.best) == b"beta\n"
+
+
+def test_no_clobber_onto_known_absent_target_copies(tmp_path: Path) -> None:
+    t = Tree(tmp_path)
+    s = t.session()
+    s.write("a.txt", "alpha\n")
+    s.write("b.txt", "beta\n")
+    s.bash("rm a.txt && cp -n b.txt a.txt")
+    rec = rec_of(scan(t), s.abs("a.txt"))
+    assert rec.best is not None and rec.best.quality is api.Quality.EXACT
+    assert api.content(rec, rec.best) == b"beta\n"
+
+
+def test_no_clobber_onto_unseen_target_is_unknown(tmp_path: Path) -> None:
+    t = Tree(tmp_path)
+    s = t.session()
+    s.write("b.txt", "beta\n")
+    s.bash("cp -n b.txt c.txt")
+    rec = rec_of(scan(t), s.abs("c.txt"))
+    assert rec.versions[-1].quality is api.Quality.UNKNOWN
+    assert exacts(rec) == [] and rec.best is None
+
+
+def test_mv_no_clobber_into_dir_keeps_target_and_source(tmp_path: Path) -> None:
+    t = Tree(tmp_path)
+    s = t.session()
+    s.write("b.txt", "beta\n")
+    s.write("sub/b.txt", "old\n")
+    s.bash("mv -n b.txt sub/")
+    dst = rec_of(scan(t), s.abs("sub/b.txt"))
+    assert dst.versions[-1].quality is api.Quality.UNKNOWN and exacts(dst) == [b"old\n"]
+    src = rec_of(scan(t), s.abs("b.txt"))
+    assert src.versions[-1].quality is api.Quality.EXACT and src.removed_by is None

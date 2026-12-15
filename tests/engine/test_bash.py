@@ -39,12 +39,14 @@ def test_cd_chains() -> None:
 
 
 def test_mv_into_dir_rules() -> None:
-    assert ops("mv a.py out") == [("mv", ["/w/p/a.py"], "/w/p/out", None)]
-    assert ops("mv b.py out2/") == [("mv", ["/w/p/b.py"], "/w/p/out2", True)]
-    assert ops("mv a b d") == [("mv", ["/w/p/a", "/w/p/b"], "/w/p/d", True)]
-    assert ops("mv -t d a") == [("mv", ["/w/p/a"], "/w/p/d", True)]
-    assert ops("git mv -f x y") == [("mv", ["/w/p/x"], "/w/p/y", None)]
-    assert ops("cp -r a b") == [("cp", ["/w/p/a"], "/w/p/b", None)]
+    assert ops("mv a.py out") == [("mv", ["/w/p/a.py"], "/w/p/out", None, False)]
+    assert ops("mv b.py out2/") == [("mv", ["/w/p/b.py"], "/w/p/out2", True, False)]
+    assert ops("mv a b d") == [("mv", ["/w/p/a", "/w/p/b"], "/w/p/d", True, False)]
+    assert ops("mv -t d a") == [("mv", ["/w/p/a"], "/w/p/d", True, False)]
+    assert ops("git mv -f x y") == [("mv", ["/w/p/x"], "/w/p/y", None, False)]
+    assert ops("cp -r a b") == [("cp", ["/w/p/a"], "/w/p/b", None, False)]
+    assert ops("cp -rn a b") == [("cp", ["/w/p/a"], "/w/p/b", None, True)]
+    assert ops("cp -- -n b") == [("cp", ["/w/p/-n"], "/w/p/b", None, False)]
 
 
 def test_heredoc_extraction() -> None:
