@@ -157,14 +157,56 @@ def test_default_root_fresh_and_dry_run(tmp_path: Path, monkeypatch: pytest.Monk
     assert again.root.name == "20261211-101010-2"  # never reuses an existing folder
 
 
-def test_fresh_root_created_meanwhile_fails(
+def test_same_second_plans_both_apply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    kw = {"claude_dir": tmp_path / "c", "now": "20261211-101010"}
+    p1 = plan_restore([ver("/p/a.txt")], **kw)
+    p2 = plan_restore([ver("/p/a.txt")], **kw)
+    assert p1.root == p2.root
+    assert p1.stamp == "20261211-101010"
+    r1 = apply_plan(p1, confirm=yes)
+    r2 = apply_plan(p2, confirm=yes)
+    assert not r1[0].error and not r2[0].error
+    assert p2.root.name == "20261211-101010-2" and p2.root != p1.root
+    assert r2[0].target == p2.root / "p" / "a.txt"
+    assert r2[0].target.read_bytes() == b"hello\n"
+    assert (p1.root / "p" / "a.txt").read_bytes() == b"hello\n"
+    assert (
+        plan_restore([ver("/p/a.txt")], claude_dir=tmp_path / "c", to=tmp_path / "o").stamp is None
+    )
+
+
+@pytest.mark.parametrize("squat", ["dir", pytest.param("symlink", marks=posix_only)])
+def test_fresh_root_taken_meanwhile_moves_to_next(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, squat: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    plan = plan_restore([ver("/p/a.txt")], claude_dir=tmp_path / "c", now="x")
+    planned = plan.root
+    elsewhere = tmp_path / "elsewhere"
+    if squat == "dir":
+        planned.mkdir(parents=True)
+    else:
+        elsewhere.mkdir()
+        planned.parent.mkdir()
+        planned.symlink_to(elsewhere)
+    res = apply_plan(plan, confirm=yes)
+    assert not res[0].error
+    assert plan.root.name == "x-2"
+    assert res[0].target == plan.root / "p" / "a.txt"
+    assert res[0].target.read_bytes() == b"hello\n"
+    assert list(planned.iterdir() if squat == "dir" else elsewhere.iterdir()) == []
+
+
+def test_fresh_root_parent_turned_file_fails_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(tmp_path)
     plan = plan_restore([ver("/p/a.txt")], claude_dir=tmp_path / "c", now="x")
-    plan.root.mkdir(parents=True)
+    (tmp_path / "unrm-restored").write_bytes(b"")
     res = apply_plan(plan, confirm=yes)
-    assert res[0].error and not (plan.root / "p").exists()
+    assert res[0].error
+    assert plan.root.name == "x"  # a plain file in the way fails once; no walk to -99
 
 
 def test_claude_dir_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

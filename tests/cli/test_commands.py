@@ -246,6 +246,28 @@ def test_restore_same_second_gets_new_root(env, monkeypatch: pytest.MonkeyPatch)
     assert (work / "unrm-restored" / "fixed-2").is_dir()
 
 
+def test_restore_lost_race_reports_new_root(env, monkeypatch: pytest.MonkeyPatch) -> None:
+    work, _ = env
+    from unrm.cli import safety
+
+    real_plan, real_apply = safety.plan_restore, safety.apply_plan
+    monkeypatch.setattr(safety, "plan_restore", lambda *a, **k: real_plan(*a, **k, now="fixed"))
+
+    def racing(plan, **k):
+        plan.root.mkdir(parents=True)  # someone else takes the planned folder first
+        return real_apply(plan, **k)
+
+    monkeypatch.setattr(safety, "apply_plan", racing)
+    r = run("restore", "/proj/src/gone.py", "--json")
+    assert r.exit_code == 0, r.output
+    d = js(r)
+    root = Path(d["root"])
+    target = Path(d["items"][0]["target"])
+    assert root.name == "fixed-2"
+    assert target.is_relative_to(root) and target.is_file()
+    assert list((work / "unrm-restored" / "fixed").iterdir()) == []
+
+
 def test_restore_loads_held_back_content(env, monkeypatch: pytest.MonkeyPatch) -> None:
     work, eng = env
     p = "/proj/lazy.txt"

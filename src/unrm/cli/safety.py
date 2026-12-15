@@ -59,6 +59,8 @@ class RestorePlan:
     root_id: tuple[int, int] | None = None  # (st_dev, st_ino) of root at plan time, if it existed
     # --to missing at plan time: its nearest existing ancestor and that dir's (st_dev, st_ino)
     anchor: tuple[Path, tuple[int, int]] | None = None
+    # <ts> of a fresh default root; apply_plan retries <stamp>-2..-99 if mkdir loses a race (RT-35)
+    stamp: str | None = None
 
 
 WRITES = (Action.CREATE, Action.OVERWRITE)
@@ -245,7 +247,8 @@ def plan_restore(
     else:
         base = Path(os.path.abspath("unrm-restored"))
         fresh = True
-        # same-second restores get "-2", "-3"...; apply_plan still creates the root with O_EXCL
+        # same-second restores get "-2", "-3"...; apply_plan creates the root with mkdir and,
+        # if it loses a race, moves on to the next free name
         names = [now] + [f"{now}-{n}" for n in range(2, 100)]
         free = [base / n for n in names if not os.path.lexists(base / n)]
         if not free:
@@ -331,7 +334,14 @@ def plan_restore(
     if not in_place and not fresh and root_id is None:
         anchor = _anchor(root)
     return RestorePlan(
-        root, in_place, final, fresh=fresh, claude_dir=claude_dir, root_id=root_id, anchor=anchor
+        root,
+        in_place,
+        final,
+        fresh=fresh,
+        claude_dir=claude_dir,
+        root_id=root_id,
+        anchor=anchor,
+        stamp=now if fresh else None,
     )
 
 
@@ -575,6 +585,29 @@ def _open_root(plan: RestorePlan) -> int | None:
     return fd
 
 
+def _rebase(plan: RestorePlan, root: Path) -> None:
+    """Move the plan to a new root: targets under the old root keep their checked relative part."""
+    old = plan.root
+    plan.items = [
+        replace(i, target=root / i.target.relative_to(old)) if i.target.is_relative_to(old) else i
+        for i in plan.items
+    ]
+    plan.root = root
+
+
+def _open_root_or_next(plan: RestorePlan) -> int | None:
+    """_open_root; a fresh root that exists by now moves on to <stamp>-2..-99 (RT-35)."""
+    for n in range(2, 100):
+        try:
+            return _open_root(plan)
+        except FileExistsError:
+            # a regular file named unrm-restored must fail once and keep its root, not walk to -99
+            if not (plan.fresh and plan.stamp is not None and os.path.isdir(plan.root.parent)):
+                raise
+            _rebase(plan, plan.root.with_name(f"{plan.stamp}-{n}"))
+    return _open_root(plan)
+
+
 def _open_root_unchecked(plan: RestorePlan) -> int | None:
     root = plan.root
     if plan.fresh:
@@ -640,13 +673,15 @@ def apply_plan(plan: RestorePlan, *, confirm: Callable[[PlannedWrite], bool]) ->
 
     Returns every item, with .error set on failures. Overwrites keep a hard-linked
     "<name>.unrm-bak-<ts>" first and replace atomically, preserving the file mode.
+    A fresh root that exists by apply time moves on to <stamp>-2..-99; plan.root and the item
+    targets are updated in place, so callers must read plan.root after apply.
     """
     ts = datetime.now().strftime("%Y%m%d-%H%M%S")
     root_error: str | None = None
     root_fd: int | None = None
     if any(i.action in WRITES for i in plan.items):
         try:
-            root_fd = _open_root(plan)
+            root_fd = _open_root_or_next(plan)
         except OSError as e:
             root_error = f"output folder: {e.strerror or e}"
     try:
