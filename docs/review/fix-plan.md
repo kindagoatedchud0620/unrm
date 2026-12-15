@@ -94,3 +94,9 @@ Rules for every fix:
 - **#14 cache:** defer (recommended) or build now.
 - **Restore layout:** keep mirroring full absolute paths (recommended for v0.1), or add `--relative-to <dir>`.
 - **Exec bit:** document only (recommended), or restore +x when a logged `chmod +x` is seen.
+
+## Follow-ups found while planning Phase 2
+
+- After a `cd` unrm can't follow (`cd $X`, `cd -`), a later relative overwrite of a tracked file keeps its exact label (T-261215-d9y-05). Needs a match-at-any-depth taint in replay.py.
+- An Edit/MultiEdit whose logged `originalFile` or `old_string` already contains U+FFFD can still come out exact (from the item-10 plan).
+- `env -C dir cmd` is not followed (RT-28 related).
