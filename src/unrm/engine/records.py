@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -168,7 +169,9 @@ class Scanner:
         self.per: list[list[Ev]] = []
 
     # --- streaming ------------------------------------------------------------
-    def scan_file(self, path: Path, session_id: str) -> None:
+    def scan_file(
+        self, path: Path, session_id: str, tick: Callable[[], None] | None = None
+    ) -> None:
         st = self.stats
         evs: list[Ev] = []
         tidx = len(self.per)
@@ -203,6 +206,8 @@ class Scanner:
                     st.garbled += 1
                     continue
                 st.parsed += 1
+                if tick is not None:  # cancel point inside big transcripts (RT-36)
+                    tick()
                 uuid = rec.get("uuid")
                 if isinstance(uuid, str):
                     # real duplicates (resumed/forked sessions) are byte-identical copies

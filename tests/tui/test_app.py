@@ -7,9 +7,10 @@ from pathlib import Path
 import pytest
 from textual.widgets import DataTable, Static
 
+from tests.fixturegen import Tree
 from tests.tui import fakes
 from unrm.cli import safety
-from unrm.engine import api
+from unrm.engine import api, records
 from unrm.tui.app import RestoreScreen, UnrmApp, matches
 
 pytestmark = pytest.mark.asyncio
@@ -146,25 +147,47 @@ async def test_help(fake) -> None:
         assert type(app.screen).__name__ == "Screen"
 
 
-async def test_quit_cancels_scan(monkeypatch) -> None:
-    started_evt, stopped = threading.Event(), threading.Event()
+async def test_quit_cancels_scan(monkeypatch, tmp_path) -> None:
+    """RT-36: q inside one big transcript stops the real engine scan within 1 s."""
+    t = Tree(tmp_path)
+    s = t.session()
+    for i in range(1000):
+        s.write(f"f{i}.txt", "x\n")
+    t.finish()  # one transcript, 2000 decoded records
+    real_ts, real_scan = records.parse_ts, api.scan
+    calls = 0
+    mid, stopped, abort = threading.Event(), threading.Event(), threading.Event()
+    stop_at = [0.0]
 
-    def slow_scan(claude_dir, flt=None, progress=None):
+    def slow_ts(v):
+        nonlocal calls
+        calls += 1
+        if calls == 20:
+            mid.set()
+        if not abort.is_set():
+            time.sleep(0.005)  # uncancelled: 2000 records x >= 5 ms > 10 s
+        return real_ts(v)
+
+    def scan(*a, **k):
         try:
-            for i in range(10_000):
-                progress(i, 10_000)
-                started_evt.set()
-                time.sleep(0.01)
+            return real_scan(*a, **k)
         finally:
+            stop_at[0] = time.perf_counter()
             stopped.set()
-        raise AssertionError("scan was not cancelled")
 
-    monkeypatch.setattr(api, "scan", slow_scan)
-    app = UnrmApp(Path("/fake"))
-    async with app.run_test() as pilot:
-        assert started_evt.wait(5)
-        await pilot.press("q")
-    assert stopped.wait(5)
+    monkeypatch.setattr(records, "parse_ts", slow_ts)
+    monkeypatch.setattr(api, "scan", scan)
+    app = UnrmApp(t.claude)
+    try:
+        async with app.run_test() as pilot:
+            assert mid.wait(10)
+            t0 = time.perf_counter()
+            await pilot.press("q")
+        assert stopped.wait(5)
+        assert stop_at[0] - t0 < 1.0
+        assert calls < 2000
+    finally:
+        abort.set()
 
 
 # --- review fixes: partial confirm, ok count, stale marker, escapes ----------------

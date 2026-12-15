@@ -10,6 +10,7 @@ import stat
 import time
 from collections import Counter
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 
 import orjson
@@ -177,7 +178,7 @@ def scan(claude_dir: Path, flt: Filter | None = None, progress: Progress | None 
     sc = Scanner(claude_dir, stats)
     for i, (path, sid) in enumerate(found):
         try:
-            sc.scan_file(path, sid)
+            sc.scan_file(path, sid, None if progress is None else partial(progress, i, len(found)))
         except OSError:
             stats.skipped["unreadable_transcript"] += 1
         if progress is not None:

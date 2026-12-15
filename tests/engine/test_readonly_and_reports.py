@@ -96,7 +96,7 @@ def test_stats_and_filters(tmp_path: Path) -> None:
     assert api.scan(t.claude, api.Filter(project=tmp_path / "elsewhere")).files == {}
     calls: list[tuple[int, int]] = []
     api.scan(t.claude, progress=lambda a, b: calls.append((a, b)))
-    assert calls == [(1, 1)]
+    assert calls[-1] == (1, 1) and set(calls[:-1]) == {(0, 1)}  # ticks inside the file
 
 
 def test_version_at_and_diff(tmp_path: Path) -> None:

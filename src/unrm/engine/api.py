@@ -165,7 +165,9 @@ class DoctorReport:
 # --- functions ---------------------------------------------------------------
 
 
-Progress = Callable[[int, int], None]  # (transcripts_done, transcripts_total); raise to cancel
+# (transcripts_done, transcripts_total). Also called once per decoded record inside a
+# transcript, with done unchanged; raise to cancel.
+Progress = Callable[[int, int], None]
 
 
 def scan(claude_dir: Path, flt: Filter | None = None, progress: Progress | None = None) -> Index:
