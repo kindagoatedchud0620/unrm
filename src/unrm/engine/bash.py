@@ -26,7 +26,9 @@ Op = tuple[Any, ...]
 
 _HEREDOC = re.compile(r"(?<!<)<<(?!<)(-?)\s*(?:'([^']*)'|\"([^\"]*)\"|\\?([A-Za-z_][\w.-]*))")
 _FD = re.compile(r"(?<![\w$&>])\d+(?=>)")
-_FRAGMENT = re.compile(r"[\w.~+@%-]*[./][\w./~+@%-]*")
+# RT-31: match whole runs and filter in _fragments; a pattern that must find '.' or '/' inside a
+# run retries every offset of a run without one (O(n^2))
+_RUN = re.compile(r"[\w./~+@%-]+")
 _GLOB = re.compile(r"[*?\[]")
 _PATHLIKE = re.compile(r"[\w./~*?\[\]@%+,-]+")
 _MAX_FRAGMENTS = 2000
@@ -647,6 +649,11 @@ def _mv_cp(verb: str, args: list[str], cwd: str | None, res: Parsed) -> None:
     res.ops.append((verb, srcs, dst, into))
 
 
+def _fragments(text: str) -> list[str]:
+    """Path-like runs: maximal runs of the path class that contain '.' or '/'."""
+    return [t for t in _RUN.findall(text) if "." in t or "/" in t]
+
+
 def _catch_all(words: list[str], body: str, cwd: str | None, res: Parsed) -> None:
     """R4: an unknown command may write any path it names; mark them (soft) untracked."""
     seen: set[str] = set()
@@ -663,8 +670,8 @@ def _catch_all(words: list[str], body: str, cwd: str | None, res: Parsed) -> Non
             # (only path-like words: `-c "print(a[0])"` code is not a glob)
             is_glob = _GLOB.search(w) and _PATHLIKE.fullmatch(w)
             res.ops.append(("untrackedglob", p, True) if is_glob else ("untrackedtree", p))
-    frags = [f for w in words for f in _FRAGMENT.findall(w)]
-    for w in frags + _FRAGMENT.findall(body)[:_MAX_FRAGMENTS]:
+    frags = [f for w in words for f in _fragments(w)]
+    for w in frags + _fragments(body)[:_MAX_FRAGMENTS]:
         w = w.strip(".,:;") if not w.startswith(".") else w.rstrip(",:;")
         if not w or w in (".", ".."):
             continue

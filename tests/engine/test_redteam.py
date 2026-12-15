@@ -4,18 +4,20 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
-from hypothesis import HealthCheck, given, settings
+from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 
 from tests.fixturegen import Tree, canon, dumps
 from unrm.engine import api
-from unrm.engine.records import DUP_CONFLICT, parse_ts
+from unrm.engine.bash import _fragments
+from unrm.engine.records import _HINT_PATH, DUP_CONFLICT, parse_ts
 
 
 def scan(t: Tree) -> api.Index:
@@ -490,3 +492,60 @@ def test_noop_pull_and_stash_skip_repo_taint(
     s.bash(cmd, stdout=stdout)
     q = rec_of(scan(t), s.abs("f.txt")).versions[-1].quality
     assert (q is api.Quality.UNKNOWN) is tainted
+
+
+# RT-31 ---------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("where", ["cmd", "heredoc", "hint"])
+def test_long_token_scan_is_linear(tmp_path: Path, where: str) -> None:
+    tok = "0123456789abcdef" * 62_500  # 1 MB, no '.' or '/'
+    t = Tree(tmp_path)
+    s = t.session()
+    s.write("a.txt", "v1\n")
+    if where == "cmd":
+        s.bash("foo " + tok)
+    elif where == "heredoc":
+        s.bash("python3 gen.py <<'EOF'\n" + tok + "\nEOF")
+    else:
+        s.bash("make build", extra_tur={"staleReadFileStateHint": tok})
+    t.finish()
+    t0 = time.perf_counter()
+    idx = api.scan(t.claude)
+    assert time.perf_counter() - t0 < 5.0
+    rec_of(idx, s.abs("a.txt"))
+
+
+# the HEAD (quadratic) patterns, verbatim: the oracles the linear rewrites must match
+OLD_FRAGMENT = re.compile(r"[\w.~+@%-]*[./][\w./~+@%-]*")
+OLD_HINT_PATH = re.compile(r"(?:[A-Za-z]:)?[\w.~+@%-]*/[\w./~+@%-]+")
+ALPHABET = ["a", "C", "Z", "9", "_", "é", ".", "/", "~", "+", "@", "%", "-"] + [
+    ":", " ", "\\", '"', "'", "\n", "$", "*",
+]  # fmt: skip
+_REGEX_TEXT = st.one_of(
+    st.text(alphabet=st.sampled_from(ALPHABET), max_size=40), st.text(max_size=30)
+)
+
+
+@settings(max_examples=1000, deadline=None)
+@given(_REGEX_TEXT)
+@example("x.y z/ .. -a")
+@example("ab")
+@example("a" * 50)
+@example("...//")
+def test_fragments_match_old_regex(s: str) -> None:
+    assert _fragments(s) == OLD_FRAGMENT.findall(s)
+
+
+@settings(max_examples=1000, deadline=None)
+@given(_REGEX_TEXT)
+@example("aC:/b")
+@example(" C:aD:/x")
+@example("C:/x")
+@example("C:/")
+@example("x:/")
+@example("ab/")
+@example("a/bC:/d")
+@example("a" * 50)
+def test_hint_paths_match_old_regex(s: str) -> None:
+    assert _HINT_PATH.findall(s) == OLD_HINT_PATH.findall(s)

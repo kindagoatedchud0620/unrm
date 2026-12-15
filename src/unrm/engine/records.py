@@ -63,7 +63,9 @@ FILE_KEYS = ("filePath", "file_path", "filename", "path", "trackingPath", "noteb
 FILE_TOOLS = frozenset({"Write", "Edit", "MultiEdit", "Read", "NotebookEdit"})
 _PREFIX = re.compile(r"^\s*(\d+)(?:\t|→)(.*)$", re.S)
 _REMINDER = re.compile(r"\n*<system-reminder>.*?</system-reminder>\s*\Z", re.S)
-_HINT_PATH = re.compile(r"(?:[A-Za-z]:)?[\w.~+@%-]*/[\w./~+@%-]+")
+# RT-31: start only at a drive prefix or a run start, so a run without '/' fails once, not at every
+# offset (linear; same matches as before, incl. a drive letter mid-run)
+_HINT_PATH = re.compile(r"(?:[A-Za-z]:|(?<![\w./~+@%-]))[\w.~+@%-]*/[\w./~+@%-]+")
 _MISSING = object()
 READ_LINE_CAP = 2000
 DUP_CONFLICT = "a duplicate record with the same id but different content was ignored"
