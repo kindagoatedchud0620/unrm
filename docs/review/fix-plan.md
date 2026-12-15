@@ -28,6 +28,7 @@ Rules for every fix:
 ## Phase 2: wrong "exact" labels (the worst kind of failure)
 
 **Done 2026-12-15** (GSD batch 261215-d9w): items 6-11 in 5c56162, 7275800, 1d8f3a6, 10aa68f + 7278368, 8b0b8e1, 5f78a8a. 453 tests pass. RT-30 CRLF/UTF-16 half still needs a real Claude Code check.
+Item 9 follow-up (script-aware taint, user-approved): plain item 9 dropped real-log disk matches 632 -> 21; known script text now narrows the taint, home-folder runs are shallow, installed tools aren't scripts. Real logs now: match 405, verify 406/405 exact. The remaining gap is project scripts with unknown or folder-walking text, which really may have changed files.
 
 | # | Problem | Fix | Test | Src |
 |---|---|---|---|---|
