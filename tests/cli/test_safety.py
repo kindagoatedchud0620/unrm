@@ -180,6 +180,53 @@ def test_claude_dir_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     assert list(claude.iterdir()) == []
 
 
+def _alias(tmp_path: Path, variant: str) -> tuple[Path, Path]:
+    """A fake claude dir under an NFC "café" folder, plus a log path that spells it differently."""
+    claude = tmp_path / "café" / ".claude"
+    (claude / "projects").mkdir(parents=True)
+    (claude / "keep").write_bytes(b"k")
+    alias = claude.with_name(".CLAUDE") if variant == "case" else tmp_path / "café" / ".claude"
+    if not alias.exists():
+        pytest.skip("this filesystem tells the two names apart")
+    # the "new" level must never be created inside the claude dir
+    return claude, alias / "projects" / "new" / "evil.jsonl"
+
+
+def _tree(d: Path) -> list[str]:
+    return sorted(str(p.relative_to(d)) for p in d.rglob("*"))
+
+
+@pytest.mark.parametrize("variant", ["case", "nfd"])
+def test_in_place_claude_dir_alias_refused(tmp_path: Path, variant: str) -> None:
+    claude, evil = _alias(tmp_path, variant)
+    if variant == "case" and not safety._FOLD_CASE:
+        pytest.skip("case is only folded at plan time on darwin/win32")
+    before = _tree(claude)
+    plan = plan_restore([ver(str(evil))], claude_dir=claude, in_place=True, project=tmp_path)
+    assert plan.items[0].action == Action.SKIP_CLAUDE_DIR
+    apply_plan(plan, confirm=yes)
+    assert _tree(claude) == before
+
+
+@posix_only
+@pytest.mark.parametrize("dir_fd", [True, False])
+@pytest.mark.parametrize("variant", ["case", "nfd"])
+def test_apply_refuses_claude_dir_alias_by_inode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dir_fd: bool, variant: str
+) -> None:
+    claude, evil = _alias(tmp_path, variant)
+    before = _tree(claude)
+    monkeypatch.setattr(safety, "_HAS_DIR_FD", dir_fd)
+    # only the inode check is left
+    monkeypatch.setattr(safety, "_at_or_under", lambda path, top: False)
+    plan = plan_restore([ver(str(evil))], claude_dir=claude, in_place=True, project=tmp_path)
+    assert plan.items[0].action == Action.CREATE
+    res = apply_plan(plan, confirm=yes)
+    assert res[0].error and "claude dir" in res[0].error
+    # unchanged tree: not even the missing intermediate folder was created
+    assert _tree(claude) == before
+
+
 def test_in_place(tmp_path: Path) -> None:
     proj = tmp_path / "proj"
     proj.mkdir()

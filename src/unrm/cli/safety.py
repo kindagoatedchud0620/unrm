@@ -130,8 +130,8 @@ def _inside(path: str, root: str) -> bool:
 
 def _at_or_under(path: Path, top: Path) -> bool:
     for p, t in (
-        (os.path.abspath(path), os.path.abspath(top)),
-        (os.path.realpath(path), os.path.realpath(top)),
+        (_key(os.path.abspath(path)), _key(os.path.abspath(top))),
+        (_key(os.path.realpath(path)), _key(os.path.realpath(top))),
     ):
         if p == t or _inside(p, t):
             return True
@@ -206,7 +206,7 @@ def with_content(rec: FileRecord, v: Version) -> Version:
     return v if data is None else replace(v, content=data)
 
 
-def _key(p: Path) -> str:
+def _key(p: Path | str) -> str:
     k = unicodedata.normalize("NFC", str(p))
     return k.casefold() if _FOLD_CASE else k
 
@@ -395,8 +395,12 @@ def _write_all(fd: int, data: bytes) -> None:
     os.fsync(fd)
 
 
-def _walk_dir_fd(root_fd: int, names: tuple[str, ...]) -> int:
-    """Open (creating as needed) root/names... without following any symlink below root."""
+def _walk_dir_fd(root_fd: int, names: tuple[str, ...], stop: tuple[int, int] | None = None) -> int:
+    """Open (creating as needed) root/names... without following any symlink below root.
+
+    Refuses to enter the dir whose (st_dev, st_ino) is stop, before any mkdir inside it: the
+    root is already proven outside it by _open_root, so a downward walk can only reach that
+    subtree through the dir itself."""
     fd = os.dup(root_fd)
     try:
         for name in names:
@@ -405,13 +409,17 @@ def _walk_dir_fd(root_fd: int, names: tuple[str, ...]) -> int:
             nfd = os.open(name, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC, dir_fd=fd)
             os.close(fd)
             fd = nfd
+            if stop is not None:
+                st = os.fstat(fd)
+                if (st.st_dev, st.st_ino) == stop:
+                    raise OSError(_IN_CLAUDE)
     except BaseException:
         os.close(fd)
         raise
     return fd
 
 
-def _walk_lstat(root: Path, names: tuple[str, ...]) -> str:
+def _walk_lstat(root: Path, names: tuple[str, ...], stop: tuple[int, int] | None = None) -> str:
     cur = str(root)
     for name in names:
         cur = os.path.join(cur, name)
@@ -420,6 +428,8 @@ def _walk_lstat(root: Path, names: tuple[str, ...]) -> str:
         st = os.lstat(cur)
         if _is_link(st) or not stat.S_ISDIR(st.st_mode):
             raise OSError(f"refusing to follow non-directory {name!r}")
+        if (st.st_dev, st.st_ino) == stop:
+            raise OSError(_IN_CLAUDE)
     return cur
 
 
@@ -599,10 +609,17 @@ def _open_root_unchecked(plan: RestorePlan) -> int | None:
     return fd
 
 
-def _write_one(root: Path, root_fd: int | None, item: PlannedWrite, data: bytes, ts: str) -> None:
+def _write_one(
+    root: Path,
+    root_fd: int | None,
+    item: PlannedWrite,
+    data: bytes,
+    ts: str,
+    claude_id: tuple[int, int] | None,
+) -> None:
     *dirs, name = item.target.relative_to(root).parts
     if root_fd is not None:
-        fd = _walk_dir_fd(root_fd, tuple(dirs))
+        fd = _walk_dir_fd(root_fd, tuple(dirs), claude_id)
         try:
             if item.action == Action.OVERWRITE:
                 _overwrite(fd, name, data, ts)
@@ -611,7 +628,7 @@ def _write_one(root: Path, root_fd: int | None, item: PlannedWrite, data: bytes,
         finally:
             os.close(fd)
     else:
-        parent = _walk_lstat(root, tuple(dirs))
+        parent = _walk_lstat(root, tuple(dirs), claude_id)
         if item.action == Action.OVERWRITE:
             _overwrite(parent, name, data, ts)
         else:
@@ -648,6 +665,11 @@ def _apply_items(
 ) -> list[PlannedWrite]:
     root = plan.root
     out: list[PlannedWrite] = []
+    claude_id: tuple[int, int] | None = None
+    if plan.claude_dir is not None:
+        with contextlib.suppress(OSError):  # a missing claude dir needs no protection
+            cst = os.stat(plan.claude_dir)
+            claude_id = (cst.st_dev, cst.st_ino)
     for item in plan.items:
         if item.action not in WRITES:
             out.append(item)
@@ -670,7 +692,7 @@ def _apply_items(
         if item.partial:
             data = render_partial(item.version)
         try:
-            _write_one(root, root_fd, item, data, ts)
+            _write_one(root, root_fd, item, data, ts, claude_id)
         except OSError as e:
             out.append(replace(item, error=f"{type(e).__name__}: {e.strerror or e}"))
         else:
