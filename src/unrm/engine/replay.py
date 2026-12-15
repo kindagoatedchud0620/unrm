@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from unrm.engine.api import Origin, Source
+from unrm.engine.bash import script_paths
 from unrm.engine.paths import group_key
 
 State = tuple[Any, ...]
@@ -324,6 +325,22 @@ def run(events: Iterable[Ev]) -> dict[str, PathLog]:
                 log.bases.setdefault(base, set()).add(tp)
         log.drafts += drafts
 
+    def script_hits(ev: Ev) -> list[str]:
+        """Tracked paths a script run may have changed: what its exact text (at run time) names,
+        else everything under the folder it ran in (only its direct files when that folder is
+        home). Never the script itself."""
+        script, shallow = ev.data
+        sk = group_key(script) if script else None
+        slog = logs.get(sk) if sk else None
+        text = slog.state[1] if slog is not None and slog.state[0] == "E" else None
+        named = script_paths(text, ev.path or "") if text is not None else None
+        if named is None:
+            pk = group_key(ev.path or "")
+            hits = sorted(c for c in kids.get(pk, ()) if c in logs) if shallow else subtree(pk)
+        else:
+            hits = sorted({g for p in named for g in subtree(group_key(p))})
+        return [g for g in hits if g != sk]
+
     def derived(ev: Ev, kind: str, path: str, data: Any = None, note: str | None = None) -> Ev:
         return Ev(
             kind,
@@ -386,6 +403,9 @@ def run(events: Iterable[Ev]) -> dict[str, PathLog]:
                     if k == "mv":
                         apply(disp, derived(ev, "rm", disp, target))
                     apply(target, derived(ev, "set", target, st))
+        elif k == "script":
+            for g in script_hits(ev):
+                apply(logs[g].display, derived(ev, "unknown", logs[g].display))
         elif ev.path is not None:
             apply(ev.path, ev)
     return logs

@@ -9,6 +9,8 @@ parse() turns one Bash tool command into file operations on canonical paths:
   ("tree", dir, sub)               repo-wide git `sub`: every tracked path under dir (soft)
   ("untrackedtree", path)          operand of an unknown command: path and all under it (soft)
   ("untrackedglob", pattern, rec)  soft untracked for tracked paths matching a glob
+  ("script", script|None, dir)     a script ran in dir: replay taints what its known text names,
+                                   or all of dir when the text is unknown (soft)
 """
 
 from __future__ import annotations
@@ -486,14 +488,32 @@ def _command(
 
 
 def _taint_tree(name: str, words: list[str], cwd: str | None, res: Parsed) -> None:
-    """A command that rewrites files under its cwd without naming them soft-taints that tree."""
+    """A command that rewrites files under its cwd without naming them soft-taints that tree;
+    a script file defers to replay, which may know the script's text."""
     if not words or not _tree_writer(name, words):
         return
     root = canon(cwd) if cwd else None
     if root is None:
         res.unparsed += 1
     elif root != "/":
-        res.ops.append(("untrackedtree", root))
+        is_script = _INTERPRETERS.match(name) or "/" in words[0]
+        script = _script_file(name, words, cwd)  # None: `-m mod`, or a path we can't expand
+        res.ops.append(("script", script, root) if is_script else ("untrackedtree", root))
+
+
+def _script_file(name: str, words: list[str], cwd: str | None) -> str | None:
+    """The script a command runs (`python x.py`, `bash x.sh`, `./x.sh`), or None (`-m mod`)."""
+    if not _INTERPRETERS.match(name):
+        return _resolve(words[0], cwd) if "/" in words[0] else None
+    args = words[1:]
+    if name == "deno" and args[:1] == ["run"]:
+        args = args[1:]
+    for w in args:
+        if w in _CODE_OPTS:
+            return None
+        if not w.startswith("-"):
+            return _resolve(w, cwd)
+    return None
 
 
 def _chdir(name: str, args: list[str], cwd: str | None, dirs: list[str | None]) -> str | None:
@@ -562,6 +582,9 @@ def _operands(name: str, words: list[str]) -> list[str]:
     return args
 
 
+_INSTALLED = re.compile(r"(?:^|/)(?:\.?venv|node_modules)/|/\.bin/|^/(?:usr|bin|sbin|opt)/")
+
+
 def _tree_writer(name: str, words: list[str]) -> bool:
     """RT-20: commands that rewrite files under the cwd without naming them."""
     args = words[1:]
@@ -586,7 +609,9 @@ def _tree_writer(name: str, words: list[str]) -> bool:
         return not any(("/" in w or "." in w) and not w.startswith("-") for w in args)
     if _INTERPRETERS.match(name):  # a script file or `-m module` may write anything under the cwd
         return "-m" in args or len(_operands(name, words)) < len(args)  # _operands drops the script
-    return "/" in words[0]  # a program run by path (`./fmt.sh`, `bin/gen`) is a script too
+    # a program run by path (`./fmt.sh`, `bin/gen`) is a script too, unless it is an installed
+    # tool (`.venv/bin/pytest`, `/usr/bin/time`): that one is judged by its name like any other
+    return "/" in words[0] and not _INSTALLED.search(words[0])
 
 
 def _git_repo_wide(sub: str, args: list[str]) -> bool:
@@ -741,6 +766,29 @@ def _mv_cp(verb: str, args: list[str], cwd: str | None, res: Parsed) -> None:
         return
     into = True if (explicit or target.endswith("/") or len(srcs) > 1) else None
     res.ops.append((verb, srcs, dst, into, keep))
+
+
+# a script that lists or walks folders, globs, or changes directory builds paths at run time
+_DYNAMIC_PATHS = re.compile(
+    r"glob|walk|iterdir|listdir|scandir|readdir|chdir|\bfind\b|\bcd\b|pushd|\*\.|/\*|\*\*"
+)
+
+
+def script_paths(text: str, cwd: str) -> list[str] | None:
+    """Paths a script's text names, resolved against the folder it ran in, or None when it may
+    touch anything there (it names "." or builds paths at run time). shortcut: a path assembled
+    from pieces (`d + "/x"`) is missed; upgrade by tracing string building if it costs exacts."""
+    if _DYNAMIC_PATHS.search(text):
+        return None
+    out: list[str] = []
+    for w in _fragments(text)[:_MAX_FRAGMENTS]:
+        if w in (".", "./"):
+            return None
+        w = w.strip(".,:;") if not w.startswith(".") else w.rstrip(",:;")
+        p = _resolve(w, cwd) if w and w != ".." else None
+        if p is not None and p != "/":
+            out.append(p)
+    return out
 
 
 def _fragments(text: str) -> list[str]:

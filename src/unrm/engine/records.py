@@ -154,6 +154,7 @@ _NOOP_GIT = {
 class Scanner:
     def __init__(self, claude_dir: Path, stats: ScanStats) -> None:
         self.claude_dir = claude_dir
+        self.home = canon(str(claude_dir.parent))  # the logs' owner's home: ~/.claude's parent
         self.fh_root = os.path.realpath(claude_dir / "file-history")
         self.stats = stats
         self.uuids: dict[str, int] = {}  # uuid -> hash of its first line
@@ -610,6 +611,12 @@ class Scanner:
             elif k == "untrackedtree" and op[1] not in diffed:
                 note = "may have been changed by Bash; state unknown"
                 ev("unknown_tree", op[1], Source.BASH_UNTRACKED, note=note, **kw)
+            elif k == "script" and op[2] not in diffed:
+                name = op[1].rsplit("/", 1)[-1] if op[1] else "a script"
+                note = f"may have been changed by script {name}; state unknown"
+                # run from the home folder: only files directly in it, not every project below
+                shallow = op[2] == self.home
+                ev("script", op[2], Source.BASH_UNTRACKED, (op[1], shallow), note=note, **kw)
             elif k == "untrackedglob":
                 note = "may have been changed by Bash; state unknown"
                 ev("unknown_glob", op[1], Source.BASH_UNTRACKED, op[2], note=note, **kw)

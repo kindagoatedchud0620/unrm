@@ -845,3 +845,96 @@ def test_script_taint_is_soft(tmp_path: Path) -> None:
     assert rec.best is not None and rec.best.quality is api.Quality.EXACT
     assert api.content(rec, rec.best) == b"v2\n"
     assert canon(s.abs("fix.py")) not in idx.files
+
+
+# fix-plan #9 follow-up: script-aware taint ------------------------------------------------
+# A script whose exact text unrm knows (Claude wrote it) taints only the paths it mentions;
+# an unknown or partial script, or one that names its own folder ("."), taints the cwd tree.
+
+
+def _stale(idx: api.Index, s: object, rel: str) -> bool:
+    return rec_of(idx, s.abs(rel)).stale_by is not None  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(
+    ("run", "script", "body", "want"),
+    [
+        ("python fix.py", "fix.py", "open('a.txt', 'w').write('x')\n", {"a.txt"}),
+        ("python3 tools/fix.py", "tools/fix.py", "p = 'out/r.txt'\n", {"out/r.txt"}),
+        ("./gen.sh", "gen.sh", "#!/bin/sh\necho hi > out/\n", {"out/r.txt"}),
+        ("bash gen.sh", "gen.sh", "sed -i s/a/b/ sub/b.txt\n", {"sub/b.txt"}),
+        ("node gen.js", "gen.js", "require('fs').writeFileSync('a.txt', '')\n", {"a.txt"}),
+        (
+            "python fix.py",
+            "fix.py",
+            "import pathlib\nfor p in pathlib.Path('.').rglob('*'):\n    p.write_text('')\n",
+            {"a.txt", "sub/b.txt", "out/r.txt"},
+        ),
+        ("(python fix.py)", "fix.py", "open('a.txt', 'w')\n", {"a.txt"}),
+    ],
+)
+def test_known_script_taints_only_what_it_names(
+    tmp_path: Path, run: str, script: str, body: str, want: set[str]
+) -> None:
+    t = Tree(tmp_path)
+    s = t.session()
+    for rel in ("a.txt", "sub/b.txt", "out/r.txt"):
+        s.write(rel, "v1\n")
+    s.write(script, body)
+    s.bash(run)
+    idx = scan(t)
+    got = {rel for rel in ("a.txt", "sub/b.txt", "out/r.txt") if _stale(idx, s, rel)}
+    assert got == want, run
+    assert not _stale(idx, s, script)
+
+
+def test_unknown_or_partial_script_taints_the_tree(tmp_path: Path) -> None:
+    t = Tree(tmp_path)
+    s = t.session()
+    s.write("a.txt", "v1\n")
+    s.write("sub/b.txt", "v1\n")
+    s.bash("python never_seen.py")  # Claude never saw this script: anything under cwd may change
+    idx = scan(t)
+    assert _stale(idx, s, "a.txt") and _stale(idx, s, "sub/b.txt")
+
+
+def test_script_text_at_run_time_counts(tmp_path: Path) -> None:
+    t = Tree(tmp_path)
+    s = t.session()
+    s.write("a.txt", "v1\n")
+    s.write("b.txt", "v1\n")
+    s.write("fix.py", "open('a.txt', 'w')\n")
+    s.bash("python fix.py")
+    s.write("fix.py", "open('b.txt', 'w')\n")  # rewritten after the run: must not taint b.txt
+    idx = scan(t)
+    assert _stale(idx, s, "a.txt") and not _stale(idx, s, "b.txt")
+
+
+def test_script_run_from_home_taints_only_files_directly_in_home(tmp_path: Path) -> None:
+    t = Tree(tmp_path)  # the fixture's home is tmp_path, the parent of its .claude folder
+    s = t.session(cwd=str(tmp_path))
+    s.write("top.txt", "v1\n")
+    s.write("proj/a.txt", "v1\n")
+    s.bash("python never_seen.py")
+    s.bash('"$TOOLS"/gen.sh')  # a script path the parser can't expand
+    s.bash("python3 -m tool")
+    idx = scan(t)
+    assert _stale(idx, s, "top.txt") and not _stale(idx, s, "proj/a.txt")
+
+
+@pytest.mark.parametrize(
+    ("cmd", "stale"),
+    [
+        (".venv/bin/pytest -q", False),
+        ("/usr/bin/time -p ls", False),
+        ("node_modules/.bin/tsc --noEmit", False),
+        (".venv/bin/python fix.py", True),  # an installed interpreter still runs a script
+        ("./bin/tool", True),  # the project's own bin folder holds its own scripts
+    ],
+)
+def test_installed_tools_by_path_are_not_scripts(tmp_path: Path, cmd: str, stale: bool) -> None:
+    t = Tree(tmp_path)
+    s = t.session()
+    s.write("a.txt", "v1\n")
+    s.bash(cmd)
+    assert _stale(scan(t), s, "a.txt") is stale, cmd

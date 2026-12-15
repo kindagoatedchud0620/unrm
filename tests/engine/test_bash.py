@@ -14,7 +14,8 @@ def trees(cmd: str) -> list[tuple]:
 
 
 def hard(cmd: str) -> list[tuple]:
-    return [o for o in ops(cmd) if not ((o[0] == "untracked" and o[2]) or o[0] == "untrackedtree")]
+    soft = ("untrackedtree", "script")
+    return [o for o in ops(cmd) if not ((o[0] == "untracked" and o[2]) or o[0] in soft)]
 
 
 def test_rm_operands_and_flags() -> None:
@@ -285,11 +286,13 @@ def test_script_runs_taint_cwd_tree() -> None:
         ("./bin/tool", "/w/p/bin/tool"),
     ):
         got = ops(cmd)
-        assert ("untrackedtree", "/w/p") in got, cmd
-        assert not any(o[1] == script for o in got), cmd
+        # replay decides: what the script's known text names, else the whole cwd tree
+        assert ("script", script, "/w/p") in got, cmd
+        assert not any(o[0] != "script" and o[1] == script for o in got), cmd
     assert ("untrackedtree", "/w/p/out.txt") in ops("python3 -u x.py out.txt")
-    assert ("untrackedtree", "/w/p") in ops("python3 -m tool")
-    assert ("untrackedtree", "/w/p/sub") in ops("cd sub && python fix.py")
+    assert ("script", None, "/w/p") in ops("python3 -m tool")  # module text unknown: the tree
+    assert ("script", None, "/w/p") in ops('"$TOOLS"/gen.sh')  # a path we can't expand
+    assert ("script", "/w/p/sub/fix.py", "/w/p/sub") in ops("cd sub && python fix.py")
     r = parse("python fix.py", None)
     assert r.ops == [] and r.unparsed == 1
     # inline code keeps its own ops
