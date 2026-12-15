@@ -1,6 +1,6 @@
 # State
 
-Current: Phase 2 done; Phase 3 (Scale) next.
+Current: Phase 3 done; Phase 4 (Finding files and output) next.
 
 ### Blockers/Concerns
 
@@ -21,3 +21,5 @@ Current: Phase 2 done; Phase 3 (Scale) next.
 | 261215-da0 | Scripts soft-taint the cwd tree, incl. subshells (fix-plan 9) | 2026-12-15 | 7278368 | .planning/quick/261215-da0-fix-plan-item-9-scripts-that-write-files-without-naming-them |
 | 261215-da1 | Lossy U+FFFD reads are unknown (fix-plan 10) | 2026-12-15 | 8b0b8e1 | .planning/quick/261215-da1-fix-plan-item-10-lossy-reads-a-read-whose-content-contains-u |
 | 261215-da2 | Bare git clean taints the cwd tree (fix-plan 11) | 2026-12-15 | 5f78a8a | .planning/quick/261215-da2-fix-plan-item-11-git-clean-bare-git-clean-fd-and-fdx-ffdx-xd |
+| 261215-jq7 | Memory no longer grows with edits x file size (fix-plan 12) | 2026-12-15 | 4243daa | .planning/quick/261215-jq7-fix-plan-item-12-memory-edits-x-file-size |
+| 261215-jq8 | q stops the TUI scan inside a big transcript (fix-plan 13) | 2026-12-15 | 6cde00b | .planning/quick/261215-jq8-fix-plan-item-13-tui-quit-hangs-during-scan |

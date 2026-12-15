@@ -41,6 +41,8 @@ Item 9 follow-up (script-aware taint, user-approved): plain item 9 dropped real-
 
 ## Phase 3: scale
 
+**Done 2026-12-15** (GSD batch 261215-jq6): item 12 in 4243daa (2 MB x 300 edits: scan peak 1.25 GB -> 38 MB, content() 636 MB -> 16 MB; also fixed content() returning the wrong version's bytes after a clock-skew draft), item 13 in 6cde00b (q stops the scan within 1 s). Item 14 deferred as decided. 472 tests pass; real logs unchanged (410 match, 803 rebuilt versions hash-checked, 0 bad).
+
 | # | Problem | Fix | Test | Src |
 |---|---|---|---|---|
 | 12 | Memory = edits × file size: 2 MB × 300 edits uses 1.3 GB. | `_record` builds bytes and a sha for every draft. Instead, hash and drop them, keeping bytes only for `best`. Drafts keep only the current state text, not every old state. `content()` already replays on demand. | tracemalloc on the 2 MB × 300 fixture: peak under 100 MB. | AU, RT-32 |

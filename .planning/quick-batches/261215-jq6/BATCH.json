@@ -1,0 +1,50 @@
+{
+  "schema_version": 2,
+  "batch_id": "261215-jq6",
+  "created_at": "2026-12-15T19:12:12.936Z",
+  "options": {},
+  "base_revision": null,
+  "head_revision": "4243daa744607abf367350b8e6a04f4498d3221d",
+  "items": [
+    {
+      "quick_id": "261215-jq7",
+      "client_id": null,
+      "description": "Fix-plan item 12 (memory = edits x file size): a 2 MB file with 300 Edits uses ~1.3 GB RSS (audit; RT-32 in docs/review/red-team.md). In src/unrm/engine (replay.py drafts -> core/records version building; find `_record` and where Version.content / sha256 / size are filled), every draft keeps the full bytes of its state and a sha. Change it so each draft's state is hashed and sized, then its bytes are dropped; keep bytes only for versions that need them (`best`, and whatever the CLI/TUI reads eagerly — check callers of Version.content; api.content() already re-materializes by replay on demand, keep that working and correct). Drafts must not hold every old state text. Test first: tracemalloc (or resource RSS delta) on a synthetic 2 MB x 300-edit fixture built with tests/fixturegen.py: peak under 100 MB; api.content() of the first, a middle and the last version still returns the right bytes; sha256/size unchanged versus today. Keep the existing perf test green. Source: audit, RT-32.",
+      "status": "complete",
+      "depends_on": [],
+      "planned_files": [],
+      "directory": null,
+      "worktree": null,
+      "dispatched_worktree": null,
+      "dispatched_branch": null,
+      "dispatched_base": null,
+      "wave": 0,
+      "commit": "4243daa",
+      "failure_reason": null,
+      "planned": false,
+      "merged": false,
+      "merge_in_flight": null,
+      "verifier_status": null
+    },
+    {
+      "quick_id": "261215-jq8",
+      "client_id": null,
+      "description": "Fix-plan item 13 (TUI quit hangs during scan): pressing `q` in the TUI while a scan runs waits until the current transcript finishes scanning (RT-36). In src/unrm/tui, the scan runs in a worker; check worker cancellation (textual `get_current_worker().is_cancelled`) inside the per-file/per-record loop via the existing progress callback (or a new cancel hook the engine checks), and make quit cancel the worker and exit promptly. Test first: a Textual Pilot test with a large synthetic transcript (or a slowed progress callback) where pressing `q` during the scan exits in under 1 s. Source: RT-36.",
+      "status": "complete",
+      "depends_on": [],
+      "planned_files": [],
+      "directory": null,
+      "worktree": null,
+      "dispatched_worktree": null,
+      "dispatched_branch": null,
+      "dispatched_base": null,
+      "wave": 0,
+      "commit": "6cde00b",
+      "failure_reason": null,
+      "planned": false,
+      "merged": false,
+      "merge_in_flight": null,
+      "verifier_status": null
+    }
+  ]
+}
