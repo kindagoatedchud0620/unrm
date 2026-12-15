@@ -1,0 +1,127 @@
+{
+  "schema_version": 2,
+  "batch_id": "261215-013",
+  "created_at": "2026-12-15T05:01:19.977Z",
+  "options": {},
+  "base_revision": "cff8f1391f2bd32a7bd7264d0aeff7d6e38a88a5",
+  "head_revision": null,
+  "items": [
+    {
+      "quick_id": "261215-014",
+      "client_id": null,
+      "description": "Fix-plan item 1 (atomic restore writes): in src/unrm/cli/safety.py make _write_new write data to a .unrm-tmp-<hex> file in the same dir (O_EXCL, fsync), then publish with no-replace semantics: os.link(tmp, name) then unlink tmp on POSIX; os.rename on Windows (refuses an existing dst natively); if link fails for a reason other than FileExistsError (no hard links, e.g. exFAT) fall back to rename after an lexists check, with a `shortcut:` comment naming the race; always unlink tmp on error. _overwrite keeps its own tmp+replace path but must reuse the raw O_EXCL create helper. Test first: monkeypatch os.write to raise ENOSPC mid-write -> target absent, no tmp left, error reported, and a re-run creates the file (in-place and default modes). Source: RT-27, audit.",
+      "status": "pending",
+      "depends_on": [],
+      "planned_files": [
+        "src/unrm/cli/safety.py",
+        "tests/cli/test_safety.py"
+      ],
+      "directory": null,
+      "worktree": null,
+      "dispatched_worktree": null,
+      "dispatched_branch": null,
+      "dispatched_base": null,
+      "wave": 0,
+      "commit": null,
+      "failure_reason": null,
+      "planned": true,
+      "merged": false,
+      "merge_in_flight": null,
+      "verifier_status": null
+    },
+    {
+      "quick_id": "261215-015",
+      "client_id": null,
+      "description": "Fix-plan item 2 (claude-dir identity check per target): --in-place --project ~ with a log path ~/.CLAUDE/... or an NFD-normalized variant writes into the real claude dir on case/normalization-insensitive filesystems. In safety.py, in _write_one call _refuse_in_claude on each target's parent dir fd (dir_fd path) after the walk, and in _at_or_under compare NFC+casefold keys when _FOLD_CASE. Test first (fake claude dir under tmp_path, skip on case-sensitive FS for the case variant): .CLAUDE and NFD variants give a skip/error and nothing is written inside the claude dir. Source: audit.",
+      "status": "pending",
+      "depends_on": [],
+      "planned_files": [
+        "src/unrm/cli/safety.py",
+        "tests/cli/test_safety.py"
+      ],
+      "directory": null,
+      "worktree": null,
+      "dispatched_worktree": null,
+      "dispatched_branch": null,
+      "dispatched_base": null,
+      "wave": 1,
+      "commit": null,
+      "failure_reason": null,
+      "planned": true,
+      "merged": false,
+      "merge_in_flight": null,
+      "verifier_status": null
+    },
+    {
+      "quick_id": "261215-016",
+      "client_id": null,
+      "description": "Fix-plan item 3 (same-second default restore root): two default restores planned in the same second pick the same ./unrm-restored/<ts>; the second fails every file. Add a `stamp: str | None` field to RestorePlan (set when fresh); in apply_plan, when creating a fresh root raises FileExistsError, try <stamp>-2..-99, rebasing every item's target onto the new root and updating plan.root, before giving up. Test first: two plans with the same now=, applied one after another, both succeed into different folders. Source: field test, RT-35.",
+      "status": "pending",
+      "depends_on": [],
+      "planned_files": [
+        "src/unrm/cli/safety.py",
+        "tests/cli/test_safety.py",
+        "tests/cli/test_commands.py"
+      ],
+      "directory": null,
+      "worktree": null,
+      "dispatched_worktree": null,
+      "dispatched_branch": null,
+      "dispatched_base": null,
+      "wave": 2,
+      "commit": null,
+      "failure_reason": null,
+      "planned": true,
+      "merged": false,
+      "merge_in_flight": null,
+      "verifier_status": null
+    },
+    {
+      "quick_id": "261215-017",
+      "client_id": null,
+      "description": "Fix-plan item 4 (non-UTF-8 stdout): with stdout encoding cp1252 (PYTHONIOENCODING=cp1252, redirected) and a non-ASCII path, restore writes the files then crashes with exit 1 and empty --json. In src/unrm/cli/commands.py main(), reconfigure sys.stdout and sys.stderr with errors=\"backslashreplace\" before running the app. Test first: subprocess with PYTHONIOENCODING=cp1252 on a fixture with a non-ASCII path -> exit 0 and parseable JSON. Source: RT-33.",
+      "status": "pending",
+      "depends_on": [],
+      "planned_files": [
+        "src/unrm/cli/commands.py",
+        "tests/cli/test_encoding.py"
+      ],
+      "directory": null,
+      "worktree": null,
+      "dispatched_worktree": null,
+      "dispatched_branch": null,
+      "dispatched_base": null,
+      "wave": 0,
+      "commit": null,
+      "failure_reason": null,
+      "planned": true,
+      "merged": false,
+      "merge_in_flight": null,
+      "verifier_status": null
+    },
+    {
+      "quick_id": "261215-018",
+      "client_id": null,
+      "description": "Fix-plan item 5 (quadratic path regexes): one long token without '.' or '/' in a Bash command makes scans quadratic (100 KB token: 27 s). _FRAGMENT (src/unrm/engine/bash.py:29) findall equals \"tokens of [\\w./~+@%-]+ that contain '.' or '/'\": replace it with a linear token regex + filter, same results. _HINT_PATH (src/unrm/engine/records.py:66): tokens of (?:[A-Za-z]:)?[\\w./~+@%-]+ whose part after the drive has a '/' followed by at least one char. Test first: a 1 MB token in a Bash command and in a hint scans in under 1 s; an equivalence property test (hypothesis) against the old regexes on short random strings. Source: RT-31.",
+      "status": "pending",
+      "depends_on": [],
+      "planned_files": [
+        "src/unrm/engine/bash.py",
+        "src/unrm/engine/records.py",
+        "tests/engine/test_redteam.py"
+      ],
+      "directory": null,
+      "worktree": null,
+      "dispatched_worktree": null,
+      "dispatched_branch": null,
+      "dispatched_base": null,
+      "wave": 0,
+      "commit": null,
+      "failure_reason": null,
+      "planned": true,
+      "merged": false,
+      "merge_in_flight": null,
+      "verifier_status": null
+    }
+  ]
+}
