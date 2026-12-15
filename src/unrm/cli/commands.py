@@ -4,6 +4,7 @@ tests can monkeypatch it); every write goes through unrm.cli.safety."""
 from __future__ import annotations
 
 import fnmatch
+import io
 import json
 import os
 import posixpath
@@ -143,8 +144,13 @@ def _json_esc(m: re.Match[str]) -> str:
 
 
 def _emit_json(c: Ctx, data: Any) -> None:
-    text = json.dumps(data, indent=2, ensure_ascii=False)
-    c.out.file.write(_JSON_UNSAFE.sub(_json_esc, text) + "\n")
+    text = _JSON_UNSAFE.sub(_json_esc, json.dumps(data, indent=2, ensure_ascii=False))
+    try:
+        text.encode(getattr(c.out.file, "encoding", None) or "utf-8")
+    except UnicodeEncodeError:
+        # backslashreplace output (\U0001f98a, \xe9) is not valid JSON; json's own \u escapes are.
+        text = _JSON_UNSAFE.sub(_json_esc, json.dumps(data, indent=2))
+    c.out.file.write(text + "\n")
 
 
 def _e(s: object) -> str:
@@ -832,4 +838,8 @@ def root(
 
 
 def main() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        # A non-UTF-8 stream must never crash a command after files are written (RT-33).
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(errors="backslashreplace")
     app(prog_name="unrm")
