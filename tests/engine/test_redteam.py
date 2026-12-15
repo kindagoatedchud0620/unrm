@@ -815,6 +815,9 @@ def test_rt28_unfollowable_cd_never_fabricates(tmp_path: Path, cmd: str) -> None
         ('python -c "print(1)"', False),
         ("node --check gen.js", False),
         ("python3 --version", False),
+        ("(python fix.py)", True),  # a subshell edge cuts the segment; the script still runs
+        ("x=$(./gen.sh)", True),
+        ("(pytest -q)", False),
     ],
 )
 def test_script_runs_soft_taint_cwd_tree(tmp_path: Path, cmd: str, stale: bool) -> None:

@@ -434,6 +434,7 @@ def _command(
     if not ok:  # cut by a paren (`$(`, a subshell edge): only a known read-only command passes
         res.unparsed += 1
         if not _read_only(name, words):
+            _taint_tree(name, words, cwd, res)
             _catch_all(_operands(name, words), "".join(b for _, b in docs), cwd, res)
         return cwd
     if not words or name == "export":
@@ -478,15 +479,21 @@ def _command(
     elif name in ("mv", "cp"):
         _mv_cp(name, words[1:], cwd, res)
     elif not _read_only(name, words):
-        if _tree_writer(name, words):
-            root = canon(cwd) if cwd else None
-            if root is None:
-                res.unparsed += 1
-            elif root != "/":
-                res.ops.append(("untrackedtree", root))
+        _taint_tree(name, words, cwd, res)
         body = "" if name == "cat" else "".join(b for _, b in docs)
         _catch_all(_operands(name, words), body, cwd, res)
     return cwd
+
+
+def _taint_tree(name: str, words: list[str], cwd: str | None, res: Parsed) -> None:
+    """A command that rewrites files under its cwd without naming them soft-taints that tree."""
+    if not words or not _tree_writer(name, words):
+        return
+    root = canon(cwd) if cwd else None
+    if root is None:
+        res.unparsed += 1
+    elif root != "/":
+        res.ops.append(("untrackedtree", root))
 
 
 def _chdir(name: str, args: list[str], cwd: str | None, dirs: list[str | None]) -> str | None:
