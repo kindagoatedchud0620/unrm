@@ -1,6 +1,6 @@
 # unrm progress
 
-**Phase:** GATE 2 — waiting for the user's OK before creating the GitHub repo, pushing, or publishing.
+**Phase:** Pushed to private repo kindagoatedchud0620/unrm; CI green on macOS/Linux/Windows x py3.10–3.13. Not yet published to PyPI.
 
 ## Done
 - Phases 0–3: skeleton, recon, design (Gate 1 approved), fixtures, engine, CLI + safety, TUI.
