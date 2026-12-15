@@ -15,6 +15,8 @@ Rules for every fix:
 
 ## Phase 1: safety and data integrity (blocks any release)
 
+**Done 2026-12-15** (GSD batch 261215-013): items 1-5 in 70ab5b4, 58440f6, 995eeb0 + 5e7b7f2, afaab29, dd4ba23. 385 tests pass. Not pushed yet.
+
 | # | Problem | Fix | Test | Src |
 |---|---|---|---|---|
 | 1 | Full disk or Ctrl-C mid-write leaves a 0-byte or half file under its real name. A retry then skips it as "exists"; in place, it replaces the missing file with a stub. | `_write_new`: write to `.unrm-tmp-*` in the same folder, fsync, then `os.link(tmp, name)` (fails if `name` exists, like O_EXCL), then unlink tmp. Clean up tmp on any error, which also fixes the leftover temp half of RT-34. | Patch `os.write` to raise ENOSPC: target absent, re-run creates it. | AU, SE#6, RT-27 |
