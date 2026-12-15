@@ -181,6 +181,12 @@ _CODE_OPTS = frozenset(["-c", "-e", "--eval", "-m", "-p", "--print"])
 _ALWAYS_TREE = frozenset(["make", "gmake", "pre-commit", "patch", "unzip"])
 _FORMATTERS = frozenset(["black", "isort", "gofmt", "prettier", "eslint", "ruff", "autopep8"])
 _READ_ONLY_TOOLS = frozenset(["mypy", "pyright", "pytest", "py.test", "py_compile", "compileall"])
+# `python -m X` unwraps to X only for these, so X's own rule applies; any other module runs like a
+# script (see _tree_writer). pip, venv, unittest, json.tool, http.server keep today's operand-only
+# behaviour instead of tainting the whole cwd. None of them becomes read-only.
+_PY_MODULES = (
+    _READ_ONLY_TOOLS | _FORMATTERS | {"pip", "venv", "unittest", "json.tool", "http.server"}
+)
 
 
 @dataclass
@@ -500,7 +506,8 @@ def _chdir(name: str, args: list[str], cwd: str | None, dirs: list[str | None]) 
 
 
 def _unwrap(words: list[str]) -> list[str]:
-    """Strip `sudo`, `env A=1`, `timeout 60`, `nice -n 5`, `uv run`, `npx`, `python -m X` -> X."""
+    """Strip `sudo`, `env A=1`, `timeout 60`, `nice -n 5`, `uv run`, `npx`, and `python -m X` -> X
+    (only for X in _PY_MODULES)."""
     while words:
         head = posixpath.basename(words[0])
         rest = words[1:]
@@ -513,7 +520,7 @@ def _unwrap(words: list[str]) -> list[str]:
         elif head == "timeout":
             rest = _skip_opts(rest, head)[1:]  # the duration
         elif _INTERPRETERS.match(head) and head.startswith("python"):
-            if rest[:1] != ["-m"] or len(rest) < 2:
+            if rest[:1] != ["-m"] or len(rest) < 2 or rest[1] not in _PY_MODULES:
                 return words
             rest = rest[1:]
         elif head not in _WRAPPERS:
@@ -568,7 +575,9 @@ def _tree_writer(name: str, words: list[str]) -> bool:
         return sub in ("fmt", "generate")
     if name in _FORMATTERS:  # unless a path is named (narrower); `-l 100`, `--select I` aren't
         return not any(("/" in w or "." in w) and not w.startswith("-") for w in args)
-    return False
+    if _INTERPRETERS.match(name):  # a script file or `-m module` may write anything under the cwd
+        return "-m" in args or len(_operands(name, words)) < len(args)  # _operands drops the script
+    return "/" in words[0]  # a program run by path (`./fmt.sh`, `bin/gen`) is a script too
 
 
 def _git_repo_wide(sub: str, args: list[str]) -> bool:
@@ -706,8 +715,12 @@ def _catch_all(words: list[str], body: str, cwd: str | None, res: Parsed) -> Non
     """R4: an unknown command may write any path it names; mark them (soft) untracked."""
     seen: set[str] = set()
     # RT-03: a plain operand may be a directory the command rewrites (`black src/`, `prettier
-    # -w .`), so it taints every tracked path under it. shortcut: read-only tools not in
-    # READ_ONLY (`pytest tests/`) taint too; add them to READ_ONLY when they cost real exacts.
+    # -w .`), so it taints every tracked path under it.
+    # shortcut: unrm never reads script bodies, so a script run by file (`python x.py`, `./x.sh`,
+    # an unknown `python -m` module; see _tree_writer) taints the whole cwd tree, even when it only
+    # reads, and misses files it writes outside its cwd. Upgrade: add read-only tools to
+    # _READ_ONLY_TOOLS when they cost real exacts; read a logged script body if `unrm verify`
+    # shows drift outside the cwd.
     # The value of an option that only sets a working dir (`--cwd .`) is not a target tree.
     for i, w in enumerate(words):
         cwd_val = i > 0 and words[i - 1] in _CWD_OPTS

@@ -218,7 +218,7 @@ Not covered: the TUI restore path (it uses the same `safety` API), Windows-speci
 | RT-15 | — | **accepted (documented limit).** Case/NFC grouping follows the host OS. Logs copied from a case-sensitive Linux machine to macOS may merge two paths that differ only by case. Revisit if reported. |
 
 ## Lead closeout (2026-12-11)
-Phase 4 exit: every RT item is fixed and verified except RT-14 and RT-15 (accepted above). Accepted leftover from round 3: a project script run as `bash fmt.sh` (or `./fmt.sh`) can rewrite files without naming them, so those files stay exact. unrm does not read script bodies. The README's limits section covers "scripts"; `unrm verify` would show any resulting drift.
+Phase 4 exit: every RT item is fixed and verified except RT-14 and RT-15 (accepted above). Accepted leftover from round 3: a project script run as `bash fmt.sh` (or `./fmt.sh`) can rewrite files without naming them, so those files stay exact. unrm does not read script bodies. The README's limits section covers "scripts"; `unrm verify` would show any resulting drift. Closed by fix-plan item 9 (2026-12-15, quick 261215-da0): an interpreter running a script file, or a program run by path, now soft-taints every tracked path under its cwd, so those files show stale instead of exact.
 
 ## Round 4 (fresh sweep, main @ c28cfc1)
 

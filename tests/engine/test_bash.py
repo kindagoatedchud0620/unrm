@@ -229,26 +229,51 @@ def test_checkers_and_wrappers_are_read_only() -> None:
         "time pytest tests",
         "poetry run pytest tests",
         "bunx tsc --noEmit",
+        "python3 -m mypy src",
+        "python --version",
+        "python3 --help",
+        "./node_modules/.bin/prettier --check .",
     ):
         assert ops(cmd) == [], cmd
     assert ops("cargo clippy --fix") != []
     assert ops("eslint --fix src") != []
 
 
-def test_interpreter_script_operand_not_tainted() -> None:
+def test_script_runs_taint_cwd_tree() -> None:
+    # fix-plan #9 (SE#2): a script run by file may write anything under the cwd
     for cmd, script in (
         ("python x.py", "/w/p/x.py"),
         ("python3 -u x.py out.txt", "/w/p/x.py"),
         ("uv run python x.py", "/w/p/x.py"),
         ("node x.js", "/w/p/x.js"),
         ("bash x.sh", "/w/p/x.sh"),
+        ("sh x.sh", "/w/p/x.sh"),
         ("ruby x.rb", "/w/p/x.rb"),
         ("timeout 60 python3 x.py", "/w/p/x.py"),
+        ("./x.sh", "/w/p/x.sh"),
+        ("./bin/tool", "/w/p/bin/tool"),
     ):
         got = ops(cmd)
+        assert ("untrackedtree", "/w/p") in got, cmd
         assert not any(o[1] == script for o in got), cmd
     assert ("untrackedtree", "/w/p/out.txt") in ops("python3 -u x.py out.txt")
-    assert ("untracked", "/w/p/a.py", True) in ops("python3 -c \"open('a.py','w')\"")
+    assert ("untrackedtree", "/w/p") in ops("python3 -m tool")
+    assert ("untrackedtree", "/w/p/sub") in ops("cd sub && python fix.py")
+    r = parse("python fix.py", None)
+    assert r.ops == [] and r.unparsed == 1
+    # inline code keeps its own ops
+    for cmd in ("python3 -c \"open('a.py','w')\"", "python3 - <<'PY'\nopen('a.py','w')\nPY"):
+        got = ops(cmd)
+        assert ("untracked", "/w/p/a.py", True) in got, cmd
+        assert ("untrackedtree", "/w/p") not in got, cmd
+    # known modules keep their own rule
+    for cmd in (
+        "python -m json.tool a.json",
+        "python -m venv .venv",
+        "python -m pip install x",
+        "python -m unittest",
+    ):
+        assert ("untrackedtree", "/w/p") not in ops(cmd), cmd
 
 
 def test_git_tree_op_names_subcommand() -> None:

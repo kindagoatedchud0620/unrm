@@ -721,3 +721,52 @@ def test_rt28_unfollowable_cd_never_fabricates(tmp_path: Path, cmd: str) -> None
     idx = scan(t)
     for rel in ("a.txt", "sub/a.txt"):
         assert all(v.source.value != "Bash heredoc" for v in rec_of(idx, s.abs(rel)).versions), rel
+
+
+# fix-plan #9 (SE#2): scripts run by file name ------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("cmd", "stale"),
+    [
+        ("python fix.py", True),
+        ("python3 -m tool", True),
+        ("node gen.js", True),
+        ("ruby x.rb", True),
+        ("bash fmt.sh", True),
+        ("sh x.sh", True),
+        ("./script.sh", True),
+        ("./bin/tool", True),
+        ("uv run python fix.py", True),
+        ("pytest -q", False),
+        ("python -m pytest -q", False),
+        ('python -c "print(1)"', False),
+        ("node --check gen.js", False),
+        ("python3 --version", False),
+    ],
+)
+def test_script_runs_soft_taint_cwd_tree(tmp_path: Path, cmd: str, stale: bool) -> None:
+    t = Tree(tmp_path)
+    s = t.session()
+    s.write("a.txt", "v1\n")
+    s.write("sub/b.txt", "v1\n")
+    s.bash(cmd)
+    idx = scan(t)
+    for rel in ("a.txt", "sub/b.txt"):
+        rec = rec_of(idx, s.abs(rel))
+        assert (rec.stale_by is not None) is stale, (cmd, rel)
+        assert rec.best is not None and api.content(rec, rec.best) == b"v1\n", (cmd, rel)
+
+
+def test_script_taint_is_soft(tmp_path: Path) -> None:
+    t = Tree(tmp_path)
+    s = t.session()
+    s.write("a.txt", "v1\n")
+    s.bash("python fix.py", effects={"a.txt": "v2\n"})
+    s.read("a.txt")
+    idx = scan(t)
+    rec = rec_of(idx, s.abs("a.txt"))
+    assert rec.stale_by is None
+    assert rec.best is not None and rec.best.quality is api.Quality.EXACT
+    assert api.content(rec, rec.best) == b"v2\n"
+    assert canon(s.abs("fix.py")) not in idx.files
