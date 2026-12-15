@@ -11,6 +11,7 @@ Version.content may be None to bound engine memory, and the planner never reads 
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
 import re
 import secrets
@@ -422,16 +423,52 @@ def _walk_lstat(root: Path, names: tuple[str, ...]) -> str:
     return cur
 
 
-def _write_new(parent: int | str, name: str, data: bytes) -> None:
+def _at(parent: int | str, n: str) -> str:
+    return n if isinstance(parent, int) else os.path.join(parent, n)
+
+
+def _write_tmp(parent: int | str, data: bytes) -> str:
+    """Create a same-folder .unrm-tmp-<hex> (O_EXCL), write + fsync it; unlink it on any error."""
+    dfd = parent if isinstance(parent, int) else None
+    tmp = f".unrm-tmp-{secrets.token_hex(6)}"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC | _O_BINARY
-    if isinstance(parent, int):
-        fd = os.open(name, flags, 0o666, dir_fd=parent)
-    else:
-        fd = os.open(os.path.join(parent, name), flags, 0o666)
+    fd = os.open(_at(parent, tmp), flags, 0o666, dir_fd=dfd)
     try:
-        _write_all(fd, data)
+        try:
+            _write_all(fd, data)
+        finally:
+            os.close(fd)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(_at(parent, tmp), dir_fd=dfd)
+        raise
+    return tmp
+
+
+def _write_new(parent: int | str, name: str, data: bytes) -> None:
+    """Publish a complete temp file under name without ever replacing an existing entry."""
+    dfd = parent if isinstance(parent, int) else None
+    tmp = _write_tmp(parent, data)
+    try:
+        if os.name == "nt":
+            os.rename(_at(parent, tmp), _at(parent, name))  # refuses an existing dst
+            return
+        try:
+            os.link(_at(parent, tmp), _at(parent, name), src_dir_fd=dfd, dst_dir_fd=dfd)
+        except FileExistsError:
+            raise
+        except OSError:  # no hard links (exFAT/FAT)
+            try:
+                os.lstat(_at(parent, name), dir_fd=dfd)
+            except FileNotFoundError:
+                # shortcut: race, an entry made at name between lstat and rename is replaced;
+                # use renameat2 RENAME_NOREPLACE once the stdlib exposes it
+                os.rename(_at(parent, tmp), _at(parent, name), src_dir_fd=dfd, dst_dir_fd=dfd)
+            else:
+                raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST)) from None
     finally:
-        os.close(fd)
+        with contextlib.suppress(OSError):
+            os.unlink(_at(parent, tmp), dir_fd=dfd)
 
 
 def _overwrite(parent: int | str, name: str, data: bytes, ts: str) -> None:
@@ -439,15 +476,14 @@ def _overwrite(parent: int | str, name: str, data: bytes, ts: str) -> None:
     dfd = parent if isinstance(parent, int) else None
 
     def at(n: str) -> str:
-        return n if dfd is not None else os.path.join(str(parent), n)
+        return _at(parent, n)
 
     st = os.stat(at(name), dir_fd=dfd, follow_symlinks=False)
     if not stat.S_ISREG(st.st_mode) or _is_link(st):
         raise OSError(f"refusing to overwrite non-regular file {name!r}")
     # fails if the backup name exists: no silent backup replacement
     os.link(at(name), at(f"{name}.unrm-bak-{ts}"), src_dir_fd=dfd, dst_dir_fd=dfd)
-    tmp = f".unrm-tmp-{secrets.token_hex(6)}"
-    _write_new(parent, tmp, data)
+    tmp = _write_tmp(parent, data)
     try:
         os.chmod(at(tmp), stat.S_IMODE(st.st_mode), dir_fd=dfd)
         os.replace(at(tmp), at(name), src_dir_fd=dfd, dst_dir_fd=dfd)
@@ -583,7 +619,7 @@ def _write_one(root: Path, root_fd: int | None, item: PlannedWrite, data: bytes,
 
 
 def apply_plan(plan: RestorePlan, *, confirm: Callable[[PlannedWrite], bool]) -> list[PlannedWrite]:
-    """Write files via a dir_fd walk (O_EXCL, O_NOFOLLOW where available).
+    """Write via a dir_fd walk; creates use a temp file published without replacing (link/rename)
 
     Returns every item, with .error set on failures. Overwrites keep a hard-linked
     "<name>.unrm-bak-<ts>" first and replace atomically, preserving the file mode.

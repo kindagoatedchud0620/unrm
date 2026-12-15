@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import os
 import stat
 import sys
@@ -206,6 +207,111 @@ def test_in_place(tmp_path: Path) -> None:
     assert not (tmp_path / "elsewhere.txt").exists()
     with pytest.raises(ValueError):
         plan_restore(vs, claude_dir=tmp_path / "c", in_place=True)
+
+
+@pytest.mark.parametrize("exc", ["enospc", "interrupt"])
+@pytest.mark.parametrize("dir_fd", [pytest.param(True, marks=posix_only), False])
+@pytest.mark.parametrize("mode", ["in_place", "default"])
+def test_write_failure_leaves_no_final_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, dir_fd: bool, exc: str
+) -> None:
+    monkeypatch.setattr(safety, "_HAS_DIR_FD", dir_fd)
+    data = b"0123456789" * 100
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    monkeypatch.chdir(tmp_path)
+
+    def plan() -> safety.RestorePlan:
+        if mode == "in_place":
+            return plan_restore(
+                [ver(str(proj / "new" / "a.txt"), data)],
+                claude_dir=tmp_path / "c",
+                in_place=True,
+                project=proj,
+            )
+        return plan_restore(
+            [ver("/new/a.txt", data)], claude_dir=tmp_path / "c", now="20260101-000000"
+        )
+
+    first = plan()
+    real_write = os.write
+    calls: list[int] = []
+
+    def flaky(fd: int, buf: bytes | memoryview) -> int:
+        calls.append(1)
+        if len(calls) == 1:
+            return real_write(fd, bytes(buf)[: len(buf) // 2])
+        if exc == "interrupt":
+            raise KeyboardInterrupt
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "write", flaky)
+        if exc == "interrupt":
+            with pytest.raises(KeyboardInterrupt):
+                apply_plan(first, confirm=yes)
+        else:
+            res = apply_plan(first, confirm=yes)
+            assert res[0].error and os.strerror(errno.ENOSPC) in res[0].error
+    assert not os.path.lexists(first.items[0].target)
+    assert list(first.root.rglob(".unrm-tmp-*")) == []
+
+    second = plan()
+    assert second.items[0].action == Action.CREATE
+    if mode == "default":
+        assert second.root != first.root
+    res = apply_plan(second, confirm=yes)
+    assert res[0].error is None
+    assert second.items[0].target.read_bytes() == data
+
+
+@posix_only
+@pytest.mark.parametrize("dir_fd", [True, False])
+def test_failed_overwrite_leaves_no_tmp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dir_fd: bool
+) -> None:
+    monkeypatch.setattr(safety, "_HAS_DIR_FD", dir_fd)
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    f = proj / "f.sh"
+    f.write_bytes(b"old bytes")
+    plan = plan_restore(
+        [ver(str(f), b"new")], claude_dir=tmp_path / "c", in_place=True, project=proj, force=True
+    )
+    assert plan.items[0].action == Action.OVERWRITE
+
+    def boom(fd: int, buf: bytes | memoryview) -> int:
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "write", boom)
+        res = apply_plan(plan, confirm=yes)
+    assert res[0].error
+    assert f.read_bytes() == b"old bytes"
+    assert list(proj.glob(".unrm-tmp-*")) == []
+
+
+@pytest.mark.parametrize("no_links", [False, True])
+def test_create_never_replaces_and_survives_no_hardlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, no_links: bool
+) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    plan = plan_restore([ver("/a.txt"), ver("/b.txt")], claude_dir=tmp_path / "c", to=root)
+    assert [i.action for i in plan.items] == [Action.CREATE, Action.CREATE]
+    (root / "a.txt").write_bytes(b"mine")
+    if no_links:
+
+        def no_link(*args: object, **kwargs: object) -> None:
+            raise OSError(errno.EPERM, os.strerror(errno.EPERM))
+
+        monkeypatch.setattr(os, "link", no_link)
+    res = apply_plan(plan, confirm=yes)
+    assert res[0].error and res[0].error.startswith("FileExistsError")
+    assert (root / "a.txt").read_bytes() == b"mine"
+    assert res[1].error is None
+    assert (root / "b.txt").read_bytes() == b"hello\n"
+    assert list(root.glob(".unrm-tmp-*")) == []
 
 
 @posix_only
