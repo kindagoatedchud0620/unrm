@@ -60,7 +60,8 @@ class PathLog:
     evs: list[Ev] = field(default_factory=list)
     drafts: list[Draft] = field(default_factory=list)
     state: State = UNKNOWN
-    bases: dict[str, set[str]] = field(default_factory=dict)  # originalFile text -> sessions
+    # originalFile text -> transcripts that started an edit from it
+    bases: dict[str, set[Path]] = field(default_factory=dict)
 
 
 def enc(text: str) -> bytes:
@@ -304,21 +305,23 @@ def run(events: Iterable[Ev]) -> dict[str, PathLog]:
         prev = log.state
         log.state, drafts = step(prev, ev)
         if ev.kind in ("full", "edit") and ev.origin is not None:
-            sid = ev.origin.session_id
+            tp = ev.origin.transcript
             base = ev.data[1] if ev.kind == "full" else ev.data[0]
-            # RT-09: our text equals what another session's earlier-ordered edit started from,
-            # so this event really came first (clock skew); don't call the result exact.
+            # RT-09: our text equals what another transcript's (main thread or a subagent)
+            # earlier-ordered edit started from, so this event really came first (clock skew);
+            # don't call the result exact. RT-29: keyed by transcript, since subagents share
+            # their parent's session id.
             if (
                 ev.kind == "full"
                 and log.state[0] == "E"
                 and log.state != prev
                 and (base is None or prev != ("E", base))
-                and log.bases.get(log.state[1], {sid}) - {sid}
+                and log.bases.get(log.state[1], {tp}) - {tp}
             ):
                 log.state = UNKNOWN
                 drafts[-1] = Draft(UNKNOWN, ev, drafts[-1].source, SKEW, ev.warnings)
             if isinstance(base, str):
-                log.bases.setdefault(base, set()).add(sid)
+                log.bases.setdefault(base, set()).add(tp)
         log.drafts += drafts
 
     def derived(ev: Ev, kind: str, path: str, data: Any = None, note: str | None = None) -> Ev:

@@ -18,6 +18,7 @@ from tests.fixturegen import Tree, canon, dumps
 from unrm.engine import api
 from unrm.engine.bash import _fragments
 from unrm.engine.records import _HINT_PATH, DUP_CONFLICT, parse_ts
+from unrm.engine.replay import SKEW
 
 
 def scan(t: Tree) -> api.Index:
@@ -335,9 +336,11 @@ def test_cross_session_skew_detected_by_original_file(tmp_path: Path) -> None:
     assert rec.versions[-1].quality is not api.Quality.EXACT
 
 
-def test_same_session_revert_is_not_skew(tmp_path: Path) -> None:
+@pytest.mark.parametrize("writer", ["session", "subagent"])
+def test_same_session_revert_is_not_skew(tmp_path: Path, writer: str) -> None:
     t = Tree(tmp_path)
-    a, b = t.session(), t.session()
+    a = t.session()
+    b = a.subagent() if writer == "subagent" else t.session()
     a.write("f.txt", "v1\n")
     b.write("f.txt", "v2\n")
     a.write("f.txt", "v1\n")  # base v2 == current state: a real revert
@@ -492,6 +495,49 @@ def test_noop_pull_and_stash_skip_repo_taint(
     s.bash(cmd, stdout=stdout)
     q = rec_of(scan(t), s.abs("f.txt")).versions[-1].quality
     assert (q is api.Quality.UNKNOWN) is tainted
+
+
+# RT-29 ---------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "pair",
+    [("sub", "sub"), ("main", "sub"), ("sub", "main"), ("session", "session")],
+    ids=["sub-sub", "main-sub", "sub-main", "session-session"],
+)
+def test_skew_between_subagents_detected(tmp_path: Path, pair: tuple[str, str]) -> None:
+    t = Tree(tmp_path)
+    s = t.session()
+    s.write("f.txt", "old\n")
+
+    def writer(kind: str) -> Any:
+        return {"sub": s.subagent, "main": lambda: s, "session": t.session}[kind]()
+
+    a, b = writer(pair[0]), writer(pair[1])
+    t.clock += timedelta(seconds=30)
+    a.write("f.txt", "from-A\n")
+    t.clock -= timedelta(seconds=15)
+    b.write("f.txt", "from-B\n")  # originalFile = from-A proves A came first
+    rec = rec_of(scan(t), s.abs("f.txt"))
+    assert rec.versions[-1].quality is api.Quality.UNKNOWN
+    assert rec.versions[-1].note == SKEW
+    assert rec.best is not None
+    assert api.content(rec, rec.best) != b"from-A\n"
+    assert rec.stale_by is not None
+
+
+def test_subagents_in_order_stay_exact(tmp_path: Path) -> None:
+    t = Tree(tmp_path)
+    s = t.session()
+    s.write("f.txt", "old\n")
+    a, b = s.subagent(), s.subagent()
+    a.write("f.txt", "from-A\n")
+    b.write("f.txt", "from-B\n")
+    rec = rec_of(scan(t), s.abs("f.txt"))
+    assert rec.versions[-1].quality is api.Quality.EXACT
+    assert rec.best is not None
+    assert api.content(rec, rec.best) == b"from-B\n"
+    assert rec.stale_by is None
 
 
 # RT-31 ---------------------------------------------------------------------------------
