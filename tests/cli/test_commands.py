@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -398,12 +399,17 @@ def test_verify_mismatch_wording(env) -> None:
     assert "differs from disk (may be later edits)" in out
 
 
+def _plain(text: str) -> str:
+    # CI (GITHUB_ACTIONS) makes Rich emit ANSI styling in help; compare on plain text
+    return re.sub(r"\x1b\[[0-9;]*m", "", text)
+
+
 def test_help_epilog_and_metavars(env) -> None:
-    out = run("--help").stdout
+    out = _plain(run("--help").stdout)
     for s in ("ISO-8601", "Exit codes", "default 30 days", "TUI", "deleted"):
         assert s in out, s
     assert "<int>" not in out and "--json                <bool>" not in out
-    out = run("restore", "--help").stdout
+    out = _plain(run("restore", "--help").stdout)
     assert "mirrors" in out and ".unrm-bak" in out and "--project" in out
 
 
