@@ -11,7 +11,6 @@ import time
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
 
 import orjson
 
@@ -32,20 +31,12 @@ from unrm.engine.api import (
 )
 from unrm.engine.paths import canon, group_key, is_windows, under
 from unrm.engine.records import Scanner
-from unrm.engine.replay import Draft, PathLog, enc, partial_text, ranges, replay_path, run
+from unrm.engine.replay import PathLog, advance, run, state_bytes
 
 DISK_CAP = 50 * 1024 * 1024
 _MIN = datetime.min.replace(tzinfo=timezone.utc)
 _QUALITY = {"E": Quality.EXACT, "P": Quality.PARTIAL, "U": Quality.UNKNOWN, "A": Quality.ABSENT}
 _REMOVERS = (Source.BASH_RM, Source.BASH_MV)
-
-
-def _state_bytes(state: tuple[Any, ...]) -> bytes | None:
-    if state[0] == "E":
-        return enc(state[1])
-    if state[0] == "P":
-        return enc(partial_text(state))
-    return None
 
 
 _O_READ = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
@@ -101,7 +92,6 @@ def _on_disk(path: str) -> bool:
 
 def _record(log: PathLog) -> FileRecord:
     drafts = log.drafts
-    datas = [_state_bytes(d.state) for d in drafts]
     best_i = None
     for want in ("E", "P"):
         for i in range(len(drafts) - 1, -1, -1):
@@ -115,18 +105,18 @@ def _record(log: PathLog) -> FileRecord:
     moved_to: str | None = None
     sessions: list[str] = []
     binary = False
-    for i, (d, data) in enumerate(zip(drafts, datas, strict=True)):
+    for i, d in enumerate(drafts):
         ev = d.ev
         v = Version(
             path=log.display,
             ts=ev.ts,
             source=d.source,
             quality=_QUALITY[d.state[0]],
-            content=data if i == best_i else None,
-            size=None if data is None else len(data),
-            sha256=None if data is None else hashlib.sha256(data).hexdigest(),
+            content=state_bytes(d.state) if i == best_i else None,
+            size=d.size,
+            sha256=d.sha256,
             confirmed=ev.confirmed,
-            known_lines=_known(d),
+            known_lines=d.known,
             origin=ev.origin,
             command=ev.command,
             note=d.note,
@@ -161,10 +151,6 @@ def _record(log: PathLog) -> FileRecord:
     for v in versions:
         object.__setattr__(v, "_unrm_rec", rec)
     return rec
-
-
-def _known(d: Draft) -> tuple[tuple[int, int], ...]:
-    return ranges(d.state[1]) if d.state[0] == "P" else ()
 
 
 def _last_confirmed(versions: list[Version]) -> Version | None:
@@ -216,12 +202,20 @@ def scan(claude_dir: Path, flt: Filter | None = None, progress: Progress | None 
     return Index(files=files, stats=stats)
 
 
-def _drafts(rec: FileRecord) -> list[Draft]:
-    cached = getattr(rec, "_unrm_drafts", None)
-    if cached is None:
-        cached = replay_path(getattr(rec, "_unrm_evs", []))
-        rec._unrm_drafts = cached  # type: ignore[attr-defined]
-    return cached
+def _replay_to(rec: FileRecord, i: int) -> bytes | None:
+    """Bytes of draft i, replayed forward from the first event with the scan's own rules."""
+    evs = getattr(rec, "_unrm_evs", [])
+    cur = getattr(rec, "_unrm_cursor", None)
+    # (events consumed, index of the first draft the last event emitted, those drafts, scratch log)
+    k, base, drafts, log = cur if cur is not None and i >= cur[1] else (0, 0, [], PathLog(rec.path))
+    # shortcut: going back restarts the replay from the first event (O(i) steps), add periodic
+    # checkpoints if the TUI's up-arrow diff feels slow on huge histories
+    while i >= base + len(drafts) and k < len(evs):
+        base += len(drafts)
+        drafts = advance(log, evs[k])
+        k += 1
+    rec._unrm_cursor = (k, base, drafts, log)  # type: ignore[attr-defined]
+    return state_bytes(drafts[i - base].state) if base <= i < base + len(drafts) else None
 
 
 def content(rec: FileRecord, v: Version) -> bytes | None:
@@ -229,11 +223,12 @@ def content(rec: FileRecord, v: Version) -> bytes | None:
         return v.content
     if v.quality not in (Quality.EXACT, Quality.PARTIAL):
         return None
-    drafts = _drafts(rec)
-    for i, x in enumerate(rec.versions):
-        if x is v and i < len(drafts):
-            return _state_bytes(drafts[i].state)
-    return None
+    i = next((n for n, x in enumerate(rec.versions) if x is v), None)
+    data = None if i is None else _replay_to(rec, i)
+    # replay re-reads file-history blobs from disk, so bytes that differ from scan time (a changed
+    # or deleted blob, or any draft misalignment) must never be returned as this version
+    ok = data is not None and v.sha256 is not None and hashlib.sha256(data).hexdigest() == v.sha256
+    return data if ok else None
 
 
 def _bytes_of(v: Version) -> bytes | None:
@@ -263,8 +258,8 @@ def unified_diff(a: Version | None, b: Version, context: int = 3) -> str:
 
     if b.quality not in (Quality.EXACT, Quality.PARTIAL):
         return f"({b.quality.value}: no content to diff)\n"
+    old = b"" if a is None else _bytes_of(a)  # older first: content()'s cursor only moves forward
     new = _bytes_of(b)
-    old = b"" if a is None else _bytes_of(a)
     if new is None or old is None:
         return "(content not available)\n"
     if b"\x00" in new or b"\x00" in old:

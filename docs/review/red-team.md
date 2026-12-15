@@ -258,7 +258,8 @@ No finding writes outside the output root or into the claude dir. The worst prob
   - Expected: linear time. For example, match `[\w.~+@%-]+` runs and keep those containing `.` or `/`, or cap the scanned length (only the first N KB of a body).
   - Test idea: `test_bash_parse_linear_on_long_tokens`: `parse("foo " + "a"*200_000)` and a heredoc body of 200k hex chars each finish in < 0.5 s.
 
-- [ ] RT-32 [severity: medium] Memory grows with edits × file size: 10 MB of logs → 1.27 GB RSS
+- [x] RT-32 [severity: medium] Memory grows with edits × file size: 10 MB of logs → 1.27 GB RSS
+  - Status (fix-plan item 12, 2026-12-15): fixed. Each draft is hashed and sized when recorded, and only the current state and the newest confirmed exact/partial draft keep their text. content() re-materializes other versions with a forward replay, using the same rules as the scan (this also fixes a version shift after RT-09 skew drafts), and returns nothing if the bytes don't match the recorded sha256. 2 MB × 300 Edits: tracemalloc peak 38 MB for the scan (was 1,254 MB), 16 MB for content() (was 636 MB).
   - Repro (`b_amp.py`): Write a 2 MB file, then 300 one-line Edits with `originalFile: null` (63% of real Edit results per log-format.md §5). The log is 10 MB. Run `/usr/bin/time -l unrm list`.
   - Observed: 1,269,972,992 bytes maximum RSS. `PathLog.drafts` keeps a full `("E", text)` for every version, and `core._record` then encodes and sha256-hashes every one of them (`datas = [_state_bytes(d.state) …]`). A 5 MB generated file (lockfile, JSON fixture) edited 2,000 times would need ~10 GB.
   - Expected: keep the full text only for the current state and for `best`. Store size/sha for the rest, and re-materialize on demand (`content()` already replays).

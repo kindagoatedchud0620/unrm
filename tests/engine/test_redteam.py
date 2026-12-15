@@ -6,6 +6,7 @@ import json
 import os
 import re
 import time
+import tracemalloc
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -14,8 +15,8 @@ import pytest
 from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 
-from tests.fixturegen import Tree, canon, dumps
-from unrm.engine import api
+from tests.fixturegen import Tree, canon, dumps, sha256
+from unrm.engine import api, replay
 from unrm.engine.bash import _fragments
 from unrm.engine.records import _HINT_PATH, DUP_CONFLICT, LOSSY_READ, parse_ts
 from unrm.engine.replay import SKEW
@@ -667,6 +668,94 @@ def test_fragments_match_old_regex(s: str) -> None:
 @example("a" * 50)
 def test_hint_paths_match_old_regex(s: str) -> None:
     assert _HINT_PATH.findall(s) == OLD_HINT_PATH.findall(s)
+
+
+# RT-32 / fix-plan 12 -------------------------------------------------------------------
+
+
+def test_big_file_many_edits_memory_is_bounded(tmp_path: Path) -> None:
+    t = Tree(tmp_path)
+    s = t.session()
+    path = canon(s.abs("big.txt"))
+    s.write("big.txt", "".join(f"line {i:06d} {'x' * 67}\n" for i in range(26_000)))
+    shas = [sha256(t.files[path])]
+    sizes = [len(t.files[path].encode())]
+    keep = {0: t.files[path]}
+    for k in range(300):
+        s.edit("big.txt", f"line {k * 86:06d} ", f"LINE {k * 86:06d} ", original=False)
+        shas.append(sha256(t.files[path]))
+        sizes.append(len(t.files[path].encode()))
+        if k + 1 in (150, 300):
+            keep[k + 1] = t.files[path]
+    t.finish()
+    tracemalloc.start()
+    try:
+        idx = api.scan(t.claude)
+        scan_peak = tracemalloc.get_traced_memory()[1]
+        tracemalloc.reset_peak()
+        rec = rec_of(idx, s.abs("big.txt"))
+        got = {i: api.content(rec, rec.versions[i]) for i in (150, 0, 300)}
+        content_peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert len(rec.versions) == 301
+    assert [v.sha256 for v in rec.versions] == shas
+    assert [v.size for v in rec.versions] == sizes
+    assert rec.best is rec.versions[300]
+    assert got == {i: keep[i].encode() for i in (150, 0, 300)}
+    assert scan_peak < 100_000_000
+    assert content_peak < 100_000_000
+
+
+def test_content_lines_up_after_skew(tmp_path: Path) -> None:
+    t = Tree(tmp_path)
+    a, b = t.session(), t.session()
+    a.write("f.txt", "A-old\n")
+    t.clock -= timedelta(hours=1)
+    b.write("f.txt", "B-new\n")
+    t.clock += timedelta(hours=2)
+    a.edit("f.txt", "A-old", "D", before="A-old\n")
+    a.write("f.txt", "E-last\n")
+    rec = rec_of(scan(t), a.abs("f.txt"))
+    got = [api.content(rec, v) for v in rec.versions]
+    assert got == [b"A-old\n", b"B-new\n", None, b"A-old\n", b"D\n", b"E-last\n"]
+    for v, data in zip(rec.versions, got, strict=True):
+        assert data is None or sha256(data) == v.sha256
+
+
+def test_timeline_diffs_replay_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    t = Tree(tmp_path)
+    s = t.session()
+    s.write("f.txt", "".join(f"l{i}\n" for i in range(40)))
+    for i in range(30):
+        s.edit("f.txt", f"l{i}\n", f"L{i}\n", original=False)
+    rec = rec_of(scan(t), s.abs("f.txt"))
+    calls = 0
+    real = replay.step
+
+    def counting(state: Any, ev: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return real(state, ev)
+
+    monkeypatch.setattr(replay, "step", counting)
+    for a, b in zip(rec.versions, rec.versions[1:], strict=False):
+        api.unified_diff(a, b)
+    assert calls <= len(rec.versions)
+
+
+def test_content_refuses_changed_backup(tmp_path: Path) -> None:
+    t = Tree(tmp_path)
+    s = t.session()
+    s.snapshot({"f.txt": "from backup\n"})
+    s.write("f.txt", "later\n")
+    rec = rec_of(scan(t), s.abs("f.txt"))
+    v = rec.versions[0]
+    assert v.source is api.Source.FILE_HISTORY
+    assert v is not rec.best
+    next(t.file_history.rglob("*@v1")).write_bytes(b"tampered\n")
+    assert api.content(rec, v) is None
+    assert api.content(rec, rec.best) == b"later\n"
 
 
 # fix-plan #6 (SE#1) --------------------------------------------------------------------

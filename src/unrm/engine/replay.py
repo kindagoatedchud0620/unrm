@@ -4,10 +4,15 @@ States are immutable tuples: ("U",) unknown, ("A",) absent, ("E", text) exact,
 ("P", {line_no: text}, total_or_None, no_nl_line_or_None) partial (no_nl: the known last
 line that has no trailing newline). Text is the file decoded as UTF-8 with
 surrogateescape, so encode(text) gives back the exact bytes.
+
+After run() records a draft it seals it: sealing stores size, sha256 and (for P) the known line
+ranges on the draft. Unless the draft is its path's newest confirmed E or P, sealing cuts its
+state to the kind letter alone, e.g. ("E",), so memory does not grow with edits x file size.
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import stat
@@ -53,6 +58,9 @@ class Draft:
     note: str | None = None
     warnings: tuple[str, ...] = ()
     moved_to: str | None = None
+    size: int | None = None
+    sha256: str | None = None
+    known: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass
@@ -63,6 +71,8 @@ class PathLog:
     state: State = UNKNOWN
     # originalFile text -> transcripts that started an edit from it
     bases: dict[str, set[Path]] = field(default_factory=dict)
+    # the newest confirmed E and P draft: the only drafts that keep their state (best is one)
+    held: dict[str, Draft] = field(default_factory=dict)
 
 
 def enc(text: str) -> bytes:
@@ -144,6 +154,14 @@ def partial_text(state: State) -> str:
     in order, each with its own line ending (the file's last line may have none)."""
     _, lines, _total, no_nl = state
     return "".join(lines[n] + ("" if n == no_nl else "\n") for n in sorted(lines))
+
+
+def state_bytes(state: State) -> bytes | None:
+    if state[0] == "E":
+        return enc(state[1])
+    if state[0] == "P":
+        return enc(partial_text(state))
+    return None
 
 
 def step(state: State, ev: Ev) -> tuple[State, list[Draft]]:
@@ -247,6 +265,49 @@ KEPT = "Bash mv/cp -n/-i/-u/-l may have left the existing file as it was; state 
 SKEW = "timestamps disagree with content (an earlier-ordered edit started from this text)"
 
 
+def advance(log: PathLog, ev: Ev) -> list[Draft]:
+    """One path's step plus the RT-09 skew check, shared by run() and core.content() so a
+    re-materialized timeline lines up draft for draft with the scan."""
+    prev = log.state
+    log.state, drafts = step(prev, ev)
+    if ev.kind in ("full", "edit") and ev.origin is not None:
+        tp = ev.origin.transcript
+        base = ev.data[1] if ev.kind == "full" else ev.data[0]
+        # RT-09: our text equals what another transcript's (main thread or a subagent)
+        # earlier-ordered edit started from, so this event really came first (clock skew);
+        # don't call the result exact. RT-29: keyed by transcript, since subagents share
+        # their parent's session id.
+        if (
+            ev.kind == "full"
+            and log.state[0] == "E"
+            and log.state != prev
+            and (base is None or prev != ("E", base))
+            and log.bases.get(log.state[1], {tp}) - {tp}
+        ):
+            log.state = UNKNOWN
+            drafts[-1] = Draft(UNKNOWN, ev, drafts[-1].source, SKEW, ev.warnings)
+        if isinstance(base, str):
+            log.bases.setdefault(base, set()).add(tp)
+    return drafts
+
+
+def _seal(log: PathLog, drafts: list[Draft]) -> None:
+    for d in drafts:
+        kind = d.state[0]
+        data = state_bytes(d.state)
+        if data is not None:
+            d.size, d.sha256 = len(data), hashlib.sha256(data).hexdigest()
+        if kind == "P":
+            d.known = ranges(d.state[1])
+        if kind in ("E", "P") and d.ev.confirmed:
+            old = log.held.get(kind)
+            if old is not None:
+                old.state = (kind,)
+            log.held[kind] = d
+        elif kind in ("E", "P"):
+            d.state = (kind,)
+
+
 def run(events: Iterable[Ev]) -> dict[str, PathLog]:
     """Global replay in merged order. Multi-path ops (rm -r, globs, mv, cp) expand here
     against the paths tracked at that moment."""
@@ -303,26 +364,8 @@ def run(events: Iterable[Ev]) -> dict[str, PathLog]:
             index(gk)
         log.display = path
         log.evs.append(ev)
-        prev = log.state
-        log.state, drafts = step(prev, ev)
-        if ev.kind in ("full", "edit") and ev.origin is not None:
-            tp = ev.origin.transcript
-            base = ev.data[1] if ev.kind == "full" else ev.data[0]
-            # RT-09: our text equals what another transcript's (main thread or a subagent)
-            # earlier-ordered edit started from, so this event really came first (clock skew);
-            # don't call the result exact. RT-29: keyed by transcript, since subagents share
-            # their parent's session id.
-            if (
-                ev.kind == "full"
-                and log.state[0] == "E"
-                and log.state != prev
-                and (base is None or prev != ("E", base))
-                and log.bases.get(log.state[1], {tp}) - {tp}
-            ):
-                log.state = UNKNOWN
-                drafts[-1] = Draft(UNKNOWN, ev, drafts[-1].source, SKEW, ev.warnings)
-            if isinstance(base, str):
-                log.bases.setdefault(base, set()).add(tp)
+        drafts = advance(log, ev)
+        _seal(log, drafts)
         log.drafts += drafts
 
     def script_hits(ev: Ev) -> list[str]:
@@ -409,12 +452,3 @@ def run(events: Iterable[Ev]) -> dict[str, PathLog]:
         elif ev.path is not None:
             apply(ev.path, ev)
     return logs
-
-
-def replay_path(evs: list[Ev]) -> list[Draft]:
-    """Re-run one path's recorded events (used to re-materialize dropped content)."""
-    state, out = UNKNOWN, []
-    for ev in evs:
-        state, drafts = step(state, ev)
-        out += drafts
-    return out
