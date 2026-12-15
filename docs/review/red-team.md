@@ -219,3 +219,89 @@ Not covered: the TUI restore path (it uses the same `safety` API), Windows-speci
 
 ## Lead closeout (2026-12-11)
 Phase 4 exit: every RT item is fixed and verified except RT-14 and RT-15 (accepted above). Accepted leftover from round 3: a project script run as `bash fmt.sh` (or `./fmt.sh`) can rewrite files without naming them, so those files stay exact. unrm does not read script bodies. The README's limits section covers "scripts"; `unrm verify` would show any resulting drift.
+
+## Round 4 (fresh sweep, main @ c28cfc1)
+
+All data is synthetic. Trees were built under `/tmp/unrm-redteam4/` with `tests/fixturegen.py`. Builder and driver scripts are in `/tmp/unrm-redteam4/scripts/`. Disk images (1 MB HFS+, 20 MB exFAT) were mounted under `/tmp/unrm-redteam4/` and detached afterwards. No real `~/.claude` was used.
+
+Counts: **critical 0, high 3, medium 4, low 5.**
+
+No finding writes outside the output root or into the claude dir. The worst problems are three new ways to get a wrong "exact", and restores that leave truncated files behind under the final name.
+
+- [ ] RT-27 [severity: high] An interrupted or failed write leaves a truncated file under its final name, and a retry then skips it as "exists"
+  - Repro (`b_inplace.py`, `interrupt.py`): 3 Writes of about 600 KB each, with paths on a 1 MB disk image. Run `restore <proj> --in-place --project <proj>`. Ctrl-C was simulated by a patched `os.write` that writes half the bytes and then raises `KeyboardInterrupt`, with `--to` on /tmp. The same happens with SIGKILL, power loss, or a full disk with `--to` or the default folder.
+  - Observed: on a full disk, f001/f002 are left as **0-byte files under their real names** (exit 3, `error: No space left on device`). After an interrupt, `f002.txt` is 202,882 of 405,765 bytes. The second run gives `skip: exists` for every item. `unrm list` now shows them as `changed`, not `missing`, so `unrm missing` hides them. In place, the user's missing file has been swapped for an empty stub that blocks the retry. `_write_new` opens the final name with O_EXCL and writes into it directly. Only `except OSError` cleans up, and it does nothing for that case, while `KeyboardInterrupt` isn't caught at all.
+  - Expected: write to a `.unrm-tmp-*` file in the same folder, fsync it, then `os.link`/`rename` it to the final name (link+unlink keeps the O_EXCL no-clobber guarantee). On any error, unlink the temp file. A file under its final name is then always complete.
+  - Test idea: `test_write_failure_leaves_no_final_file`: monkeypatch `os.write` to write half and raise `OSError(ENOSPC)` (and in a second case `KeyboardInterrupt`). Assert the target doesn't exist and no `.unrm-tmp-*` is left behind. Then re-run and assert `create`.
+
+- [ ] RT-28 [severity: high] Redirects and heredocs inside `( cd x; … )` or after `pushd x` are resolved against the outer cwd: a fabricated EXACT on the wrong file, and the real target stays EXACT
+  - Repro (`b_pushd.py`): Write `/proj/a.txt`=`keep`, `/proj/sub/a.txt`=`orig` (and the same for `b`). Then Bash `pushd sub && cat > a.txt <<'EOF'\nnew\nEOF` and `(cd sub; cat > b.txt <<'EOF'\nnew-b\nEOF\n)`. Run `restore /proj --to out`.
+  - Observed: `/proj/a.txt` and `/proj/b.txt` come back as `new` / `new-b` (best `exact`, source `Bash heredoc`), and `/proj/sub/a.txt` / `sub/b.txt` as `orig` / `orig-b` (exact, not stale). **All four are wrong.** Cause: in `bash._command`, redirects are handled before the `if not ok` (subshell) check, using a cwd that wasn't updated: a `cd` inside a subshell keeps the outer cwd, and `pushd`/`popd` aren't treated as `cd` at all. Related: `(cd sub && echo x > a.txt)` taints `/proj/a.txt` (soft) and leaves `/proj/sub/a.txt` exact, and `env -C sub sh -c '…'` does the same.
+  - Expected: after a `cd` the parser can't follow (inside a subshell, `pushd`, `cd $VAR`), the cwd becomes unknown (None). Relative redirect or heredoc targets are then unparsed, never a FULL event. Treat `pushd DIR` like `cd DIR`, and `popd` as an unknown cwd.
+  - Test idea: `test_subshell_cd_heredoc_not_exact` and `test_pushd_heredoc_resolves_or_unknowns`: neither `/proj/a.txt` nor `/proj/b.txt` may gain a Bash heredoc version, and `/proj/sub/*.txt` must be stale/unknown.
+
+- [ ] RT-29 [severity: high] The RT-09 clock-skew check is keyed by `session_id`, but subagent transcripts share their parent's `sessionId`, so skew between subagents (or a subagent and the main thread) is never caught
+  - Repro (`b_sidechain.py` vs `b_sidechain_ctrl.py`): main writes `f.txt`=`old`. Subagent A writes `from-A`. Subagent B then writes `from-B`, and its `originalFile` is `from-A`. A's records carry a timestamp 10 s later than B's (its result was logged late). The control is the same data as two separate main sessions.
+  - Observed: the control gives the SKEW `unknown` version and best = `originalFile` `from-B`, which is correct. The subagent version gives best `exact` / `Write` = **`from-A`**, and restore writes `from-A`. Cause: `replay.run` checks `log.bases.get(text, {sid}) - {sid}`, and both sidechains have the same `sid`.
+  - Expected: key the bases by transcript (or `(session_id, agentId)`/`Origin.transcript`), not by session id, so parallel/background subagents and the main thread count as separate writers.
+  - Test idea: `test_skew_between_subagents_detected`: the scenario above through `fixturegen` `subagent()`. Assert that the last version is `unknown` with the SKEW note and that best's sha is `from-B`.
+
+- [ ] RT-30 [severity: medium, needs verification] CRLF and UTF-16 files are probably rebuilt as LF/UTF-8 yet labelled exact
+  - Reasoning (not reproduced against real Claude Code; the binary's JS couldn't be inspected): Claude Code's Edit/Read/Write tools are believed to read a file with CRLF→LF normalization and BOM-based UTF-16LE detection, log the normalized text (`originalFile`, `file.content`, `oldString`), and write back with the file's original line endings and encoding. unrm encodes every logged string as UTF-8 bytes as-is (design §2.3 "Byte rules"). For a CRLF or UTF-16 file that Claude only Read or Edited, the rebuild would then be the LF/UTF-8 text labelled `exact`. log-format.md §9 found zero CRLF in 646 Writes on one macOS machine, which fits normalization just as well as it fits "no CRLF files".
+  - Expected: verify once, by having Claude Code edit a CRLF file and a UTF-16LE-BOM file in a scratch folder and comparing `unrm verify`. If confirmed: when a file-history blob or the disk shows CRLF/UTF-16, or the logged text came from Read/originalFile alone, downgrade to a `warnings` entry ("line endings/encoding may differ") or convert using the blob's style.
+  - Test idea: a fixture with a file-history blob containing `a\r\nb\r\n` followed by an Edit whose originalFile is `a\nb\n`. Assert that best carries a line-ending warning instead of a plain exact.
+
+- [ ] RT-31 [severity: medium] Quadratic regexes: one long dot-less token in a Bash command stalls every scan (100 KB → 27 s; 1 MB → ~45 min)
+  - Repro (`redos.py`, `b_redos.py`): Bash `python3 gen.py <<'EOF'\n<100,000 hex chars>\nEOF`, then `unrm list`. The same happens for a long word argument of any unknown command (`foo aaaa…`) and for a long digit run.
+  - Observed: `bash.parse` takes 0.07 s / 0.27 s / 1.09 s at 5k/10k/20k chars, and `unrm list` takes 6.9 s at 50 KB and 27.5 s at 100 KB. That is O(n²): `_FRAGMENT = [\w.~+@%-]*[./][\w./~+@%-]*` backtracks over the whole run from every start position when there is no `.` or `/`. `_FRAGMENT.findall(body)` scans the whole heredoc body before the `[:_MAX_FRAGMENTS]` cut. `records._HINT_PATH` has the same shape (0.43 s at 20k). Hex, long base-10 data or a minified blob in a heredoc are realistic, and the cost is paid on every command and every TUI start.
+  - Expected: linear time. For example, match `[\w.~+@%-]+` runs and keep those containing `.` or `/`, or cap the scanned length (only the first N KB of a body).
+  - Test idea: `test_bash_parse_linear_on_long_tokens`: `parse("foo " + "a"*200_000)` and a heredoc body of 200k hex chars each finish in < 0.5 s.
+
+- [ ] RT-32 [severity: medium] Memory grows with edits × file size: 10 MB of logs → 1.27 GB RSS
+  - Repro (`b_amp.py`): Write a 2 MB file, then 300 one-line Edits with `originalFile: null` (63% of real Edit results per log-format.md §5). The log is 10 MB. Run `/usr/bin/time -l unrm list`.
+  - Observed: 1,269,972,992 bytes maximum RSS. `PathLog.drafts` keeps a full `("E", text)` for every version, and `core._record` then encodes and sha256-hashes every one of them (`datas = [_state_bytes(d.state) …]`). A 5 MB generated file (lockfile, JSON fixture) edited 2,000 times would need ~10 GB.
+  - Expected: keep the full text only for the current state and for `best`. Store size/sha for the rest, and re-materialize on demand (`content()` already replays).
+  - Test idea: a `tracemalloc` bound in a test: a 1 MB file plus 200 edits stays under ~50 MB peak.
+
+- [ ] RT-33 [severity: medium] A non-UTF-8 stdout crashes with a Rich traceback, and `restore` crashes **after** writing: exit 1 and empty `--json`
+  - Repro (`b_uni.py`, a path `/proj/café/日本.txt`): `PYTHONIOENCODING=ascii unrm … list` (also `cp1252`, `latin-1`, or `PYTHONUTF8=0 LC_ALL=C`). On Windows with Python 3.10–3.14, any redirected output (`unrm list --json > f.json`) uses the ANSI code page by default.
+  - Observed: `UnicodeEncodeError` traceback, exit 1. `restore … --to out --json` with cp1252 writes both files and then crashes. stdout is 0 bytes and the exit code is 1, which the docs define as "nothing matched or nothing written". A script that retries on non-zero restores twice. `LANG=C` / `LC_ALL=POSIX` alone are fine (PEP 538 coercion), as are `TERM=dumb` and `NO_COLOR`.
+  - Expected: reconfigure stdout/stderr with `errors="backslashreplace"` (or force UTF-8 for `--json`) at startup, so output can never fail after a write.
+  - Test idea: `test_restore_json_ascii_stdout`: run the CLI in a subprocess with `PYTHONIOENCODING=ascii` on a non-ASCII path. Assert valid JSON on stdout and exit 0.
+
+- [ ] RT-34 [severity: low] A failed overwrite leaves debris, and `--force` can never succeed on filesystems without hard links
+  - Repro: `--in-place --force` (pty, answer `a`) on a full 1 MB image: data is safe, but three 0-byte `.unrm-tmp-*` files and three `.unrm-bak-*` links are left behind (`_write_new` for the temp file raises before the `try` that unlinks it). On exFAT: `error: OSError: Operation not supported` from `os.link`, and the file is unchanged.
+  - Expected: unlink the temp file on every failure path, and remove the just-made `.unrm-bak` link if the replace didn't happen. On EPERM/ENOTSUP from `link`, fall back to a copied backup (O_EXCL) or say plainly "this filesystem has no hard links; restore to a folder instead".
+  - Test idea: monkeypatch `_write_all` to raise ENOSPC during an overwrite. Assert the directory listing is exactly what it was before (no `.unrm-tmp-*`, no new `.unrm-bak-*`).
+
+- [ ] RT-35 [severity: low] Two default restores started in the same second: the second fails everything instead of taking `-2`
+  - Repro: two `unrm restore /proj --json` started in parallel from the same cwd (3 of 3 trials).
+  - Observed: one gets exit 0. The other gets exit 3 with every item `error: output folder: File exists`. The planner picks the free name, but `_open_root_unchecked` doesn't retry when its `mkdir` loses the race. Safe, but surprising.
+  - Expected: on `FileExistsError` for a fresh root, try the next `-N` name.
+  - Test idea: pre-create the planned fresh root between `plan_restore` and `apply_plan`. Assert that the items land in `<ts>-2`.
+
+- [ ] RT-36 [severity: low] TUI: `q` during a scan closes the UI, but the process keeps running until the current transcript is done
+  - Repro (`pilot.py quit_during_scan` on the RT-31 100 KB tree): `q` is handled in 0.1 s, and the process exits after 28 s. Cancellation is only checked in the per-transcript progress callback.
+  - Expected: also check `worker.is_cancelled` every N lines inside `scan_file` (via the progress hook), or run the scan in a daemon thread so exit isn't blocked.
+  - Test idea: Pilot test with a fake `api.scan` that sleeps in a loop calling `progress`. Quitting returns in < 1 s.
+
+- [ ] RT-37 [severity: low] CI never runs the Python the repo develops on, or the dependency floors
+  - `.python-version` is 3.14 (the local venv is 3.14), but the CI matrix stops at 3.13. `pyproject` declares only lower bounds (`textual>=0.80`, `typer>=0.12`, `rich>=13`, `orjson>=3.9`), and `uv sync --locked` always tests the newest locked versions, so the floors are untested. Workflows themselves look fine: SHA-pinned actions, `persist-credentials: false`, `contents: read`, no `${{ github.* }}` in `run:`, and trusted publishing isolated in its own job with `id-token: write`.
+  - Expected: add 3.14 to the matrix, and add one job with `uv sync --resolution lowest-direct` (or raise the floors to what is tested).
+
+- [ ] RT-38 [severity: low] Misleading plan output
+  - A file sitting where a directory is needed (`out/proj/sub` is a file) gives `skip: unsafe path` with **target = the root** and reason "path is not safe to write", not the blocking component. A run from inside the claude dir prints "wrote 0 file(s) to …/unrm-restored/<ts>", naming a folder that was never created.
+  - Expected: report the real target and say "a file is in the way at …". Say "nothing written (output folder is inside the claude dir)".
+
+### Tried and held (round 4)
+
+- **Filesystem**: read-only target subdir → per-item `PermissionError`, the rest written, exit 3. Unwritable cwd → `output folder: Permission denied` for each item. A path of 6×250-byte components (> PATH_MAX) is written correctly through the dir_fd walk. A newline in a name → `%0A`. exFAT restore folder: hostile characters were already escaped, and no clobbering happened. A forced overwrite on a full disk or on exFAT never lost the original (the hard-link backup failed first, or the replace never ran).
+- **Concurrency**: two restores into the same `--to`, and `--in-place` racing a file creation: O_EXCL makes the loser report `File exists` with nothing overwritten. A growing or truncated last transcript line is counted as garbled. No partial JSON prefix can parse as a record.
+- **Hostile environment**: `--claude-dir /` → "no files match" (exit 1). A FIFO → "claude dir not found" (exit 2), no hang. cwd inside the claude dir → every item `skip: target inside claude dir` and nothing created. `LANG=C`, `LC_ALL=POSIX`, `TERM=dumb`, `NO_COLOR` all work (see RT-33 for real non-UTF-8 encodings). HOME-unset was not run (it would read the real `~/.claude`).
+- **ReDoS, other shapes**: unclosed quotes, 20k backslashes, 2k nested `$(`, 2k heredoc markers, quote-heavy words: all linear (< 10 ms). Only RT-31's shape is quadratic.
+- **TUI (Pilot)**: names with OSC title, `ESC[2J`, OSC 52 clipboard, BEL, Rich markup `[bold]`/`[link=file://…]`, `:warning:`, U+202E. They never reach the screen raw (no ESC/BEL in the exported screen, no markup applied) in the file list, timeline, diff or restore modal. The restore lands only in `./unrm-restored/<ts>/`, with escaped names. The TUI calls `plan_restore` without `to`/`in_place`/`force` and `apply_plan(confirm=lambda _: False)`, so no path leads to an overwrite or a write outside the fresh root. A 2 MB diff renders in 0.01 s.
+- **Output channels**: `--json` escapes C0/C1/bidi/zero-width/surrogates and stays valid JSON for hostile names. The `try: unrm list --glob '…'` hint is built from the user's own argument with `shlex.quote` and then display-escaped, so it can't inject.
+- **Exactness**: quoted-heredoc parsing (two heredocs in one command, `<<-`, indented or CRLF terminator, `$(…)` inside a quoted body, `>>` appended after the heredoc) gives FULL only for the exact `cat > f <<'X'` form, and the later appends taint it. Unicode-normalization or CRLF mismatches in `old_string` give `old_string not found` → UNKNOWN, never a wrong exact (the RT-30 risk comes from upstream normalization, not from replay).
+- **Supply chain**: no import-time side effects (`__init__` only sets `__version__`). `python -m unrm` just calls `main()`. The build backend is pinned to `uv_build>=0.13.8,<0.14`.
+
+Not covered: Windows (locked-file `os.replace`, cp1252 console end-to-end), real Claude Code behaviour for RT-30, and SIGKILL in a real process (the mechanism was shown with a simulated interrupt and ENOSPC).
