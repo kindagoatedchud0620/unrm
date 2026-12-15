@@ -17,7 +17,7 @@ from hypothesis import strategies as st
 from tests.fixturegen import Tree, canon, dumps
 from unrm.engine import api
 from unrm.engine.bash import _fragments
-from unrm.engine.records import _HINT_PATH, DUP_CONFLICT, parse_ts
+from unrm.engine.records import _HINT_PATH, DUP_CONFLICT, LOSSY_READ, parse_ts
 from unrm.engine.replay import SKEW
 
 
@@ -538,6 +538,59 @@ def test_subagents_in_order_stay_exact(tmp_path: Path) -> None:
     assert rec.best is not None
     assert api.content(rec, rec.best) == b"from-B\n"
     assert rec.stale_by is None
+
+
+# RT-30 / fix-plan 10 -------------------------------------------------------------------
+
+
+def _reader(t: Tree, old: bool) -> Any:
+    """The main session reads with toolUseResult; an old subagent's Reads carry only text."""
+    s = t.session()
+    return s.subagent(version="2.1.326") if old else s
+
+
+@pytest.mark.parametrize("old", [False, True], ids=["toolUseResult", "tool_result"])
+@pytest.mark.parametrize("ranged", [False, True], ids=["full", "range"])
+def test_lossy_read_unknown(tmp_path: Path, ranged: bool, old: bool) -> None:
+    t = Tree(tmp_path)
+    r = _reader(t, old)
+    t.files[canon(r.abs("data.csv"))] = "caf\ufffd,1\n"
+    if ranged:
+        r.read("data.csv", offset=1, limit=1)
+    else:
+        r.read("data.csv")
+    rec = rec_of(scan(t), r.abs("data.csv"))
+    assert rec.versions[-1].quality is api.Quality.UNKNOWN
+    assert rec.versions[-1].note == LOSSY_READ
+    assert rec.versions[-1].source is api.Source.READ
+    assert rec.best is None
+
+
+@pytest.mark.parametrize("old", [False, True], ids=["toolUseResult", "tool_result"])
+def test_normal_read_stays_exact(tmp_path: Path, old: bool) -> None:
+    t = Tree(tmp_path)
+    r = _reader(t, old)
+    t.files[canon(r.abs("data.csv"))] = "cafe,1\n"
+    r.read("data.csv")
+    rec = rec_of(scan(t), r.abs("data.csv"))
+    assert rec.best is not None
+    assert rec.best.quality is api.Quality.EXACT
+    assert rec.versions[-1].note is None
+
+
+def test_lossy_read_after_write_keeps_best(tmp_path: Path) -> None:
+    t = Tree(tmp_path)
+    s = t.session()
+    s.write("data.csv", "caf\u00e9,1\n")
+    t.files[canon(s.abs("data.csv"))] = "caf\ufffd,1\n"  # re-encoded outside Claude
+    s.read("data.csv")
+    rec = rec_of(scan(t), s.abs("data.csv"))
+    assert rec.best is not None
+    assert rec.best.source is api.Source.WRITE
+    assert rec.best.quality is api.Quality.EXACT
+    assert rec.stale_by is rec.versions[-1]
+    assert rec.versions[-1].quality is api.Quality.UNKNOWN
+    assert rec.versions[-1].note == LOSSY_READ
 
 
 # RT-31 ---------------------------------------------------------------------------------

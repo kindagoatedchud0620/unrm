@@ -69,6 +69,7 @@ _HINT_PATH = re.compile(r"(?:[A-Za-z]:|(?<![\w./~+@%-]))[\w.~+@%-]*/[\w./~+@%-]+
 _MISSING = object()
 READ_LINE_CAP = 2000
 DUP_CONFLICT = "a duplicate record with the same id but different content was ignored"
+LOSSY_READ = "read showed replacement characters; file is probably not UTF-8"
 _CUT_MARKS = ("[truncated]", "... (truncated)")
 
 
@@ -510,6 +511,12 @@ class Scanner:
                 st.unknown_shapes[f"Read:{typ}"] += 1
                 return
             body: str = f["content"]
+            # SE#3/RT-30: Claude Code shows non-UTF-8 bytes as U+FFFD; real bytes unknown.
+            # shortcut: a valid UTF-8 file that really contains U+FFFD is downgraded too (safe:
+            # unknown, never a wrong exact); revisit if users report it.
+            if "\ufffd" in body:
+                ev("unknown", p, Source.READ, note=LOSSY_READ)
+                return
             start, num, total = f.get("startLine"), f.get("numLines"), f.get("totalLines")
             capped = tur.get("truncatedByTokenCap") or f.get("truncatedByTokenCap")
             if start == 1 and num == total and isinstance(num, int) and not capped:
@@ -532,6 +539,9 @@ class Scanner:
         # shortcut: the cut marker is unverified on real logs; any line >= the cap is distrusted.
         if any(len(x) >= READ_LINE_CAP or x.endswith(_CUT_MARKS) for x in lines):
             st.skipped["read_truncated"] += 1
+            return
+        if any("\ufffd" in x for x in lines):  # lossy text, as above
+            ev("unknown", p, Source.READ, note=LOSSY_READ)
             return
         ranged = "offset" in inp or "limit" in inp
         if first == 1 and not ranged and len(lines) < 2000:
