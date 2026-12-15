@@ -630,3 +630,48 @@ def test_mv_no_clobber_into_dir_keeps_target_and_source(tmp_path: Path) -> None:
     assert dst.versions[-1].quality is api.Quality.UNKNOWN and exacts(dst) == [b"old\n"]
     src = rec_of(scan(t), s.abs("b.txt"))
     assert src.versions[-1].quality is api.Quality.EXACT and src.removed_by is None
+
+
+# RT-28 ---------------------------------------------------------------------------------
+
+
+def test_rt28_subshell_and_pushd_heredocs_land_in_subfolder(tmp_path: Path) -> None:
+    t = Tree(tmp_path)
+    s = t.session()
+    for name, top, sub in (("a", "keep", "orig"), ("b", "keep-b", "orig-b")):
+        s.write(f"{name}.txt", top + "\n")
+        s.write(f"sub/{name}.txt", sub + "\n")
+    s.bash("pushd sub && cat > a.txt <<'EOF'\nnew\nEOF")
+    s.bash("(cd sub; cat > b.txt <<'EOF'\nnew-b\nEOF\n)")
+    idx = scan(t)
+    for rel, want, source in (
+        ("a.txt", b"keep\n", "Write"),
+        ("b.txt", b"keep-b\n", "Write"),
+        ("sub/a.txt", b"new\n", "Bash heredoc"),
+        ("sub/b.txt", b"new-b\n", "Bash heredoc"),
+    ):
+        rec = rec_of(idx, s.abs(rel))
+        assert rec.best is not None and rec.best.quality is api.Quality.EXACT, rel
+        assert api.content(rec, rec.best) == want, rel
+        assert rec.best.source.value == source, rel
+        assert rec.stale_by is None, rel
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "cd $D && cat > a.txt <<'EOF'\nnew\nEOF",
+        "cd $(git rev-parse --show-toplevel) && cat > a.txt <<'EOF'\nnew\nEOF",
+        "popd && cat > a.txt <<'EOF'\nnew\nEOF",
+        "(cd sub; case $x in y) cat > a.txt <<'EOF'\nnew\nEOF\n;; esac)",
+    ],
+)
+def test_rt28_unfollowable_cd_never_fabricates(tmp_path: Path, cmd: str) -> None:
+    t = Tree(tmp_path)
+    s = t.session()
+    s.write("a.txt", "keep\n")
+    s.write("sub/a.txt", "orig\n")
+    s.bash(cmd)
+    idx = scan(t)
+    for rel in ("a.txt", "sub/a.txt"):
+        assert all(v.source.value != "Bash heredoc" for v in rec_of(idx, s.abs(rel)).versions), rel

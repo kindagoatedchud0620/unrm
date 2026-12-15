@@ -262,31 +262,38 @@ def _is_punct(tok: str) -> bool:
     return tok[:1] in _PUNCT and not tok.strip("();<>|&\n")
 
 
-def _segments(tokens: list[str]) -> list[tuple[list[str], bool]]:
-    """Split on && || ; | & newline. Returns (tokens, ok); ok=False for subshell segments."""
-    segs: list[tuple[list[str], bool]] = []
+def _segments(tokens: list[str]) -> list[tuple[list[str], bool, str]]:
+    """Split on && || ; | & newline. Returns (tokens, ok, parens): ok=False for a segment cut by a
+    paren; parens = the `(` and `)` met since the previous segment began, in order."""
+    segs: list[tuple[list[str], bool, str]] = []
     cur: list[str] = []
     ok = True
     comment = False
+    parens = start = ""
     for tok in tokens:
         if comment:
             if "\n" in tok:
                 comment = False
+                tok = tok[tok.rindex("\n") :]  # a paren before the newline is comment text
             else:
                 continue
-        if _is_punct(tok) and not tok.lstrip("&").startswith((">", "<")):
-            if "(" in tok or ")" in tok:
-                ok = False
-            if cur:
-                segs.append((cur, ok))
-            cur, ok = [], "(" not in tok
-            continue
+        if _is_punct(tok):
+            parens += "".join(c for c in tok if c in "()")
+            if not tok.lstrip("&").startswith((">", "<")):
+                if "(" in tok or ")" in tok:
+                    ok = False
+                if cur:
+                    segs.append((cur, ok, start))
+                cur, ok = [], "(" not in tok
+                continue
         if not cur and tok.startswith("#"):
             comment = True
             continue
+        if not cur:
+            start, parens = parens, ""
         cur.append(tok)
     if cur:
-        segs.append((cur, ok))
+        segs.append((cur, ok, start))
     return segs
 
 
@@ -310,7 +317,20 @@ def parse(command: str, cwd: str | None) -> Parsed:
         return res
     doc_i = 0
     env: dict[str, str] = {}  # plain VAR=literal assignments seen so far in this command
-    for seg, ok in _segments(tokens):
+    dirs: list[str | None] = []  # this command's own pushd stack
+    scopes: list[tuple[str | None, list[str | None]]] = []  # (cwd, dirs) saved at each open `(`
+    # a case pattern's bare `)` and a function body's cd (runs when called) can't be placed
+    sure = not any(t == "esac" or (_is_punct(t) and "()" in t) for t in tokens)
+    first = cwd
+    for seg, ok, parens in _segments(tokens):
+        # RT-28: a subshell's cd/pushd ends at its `)`; a `)` with nothing open is ignored.
+        for c in parens:
+            if c == "(":
+                scopes.append((cwd, dirs.copy()))
+            elif scopes:
+                cwd, dirs = scopes.pop()
+        if not sure and cwd != first:  # once moved, the cwd stays unknown
+            cwd = first = None
         words: list[str] = []
         redirects: list[tuple[str, str]] = []
         seg_docs: list[tuple[bool, str]] = []
@@ -335,7 +355,7 @@ def parse(command: str, cwd: str | None) -> Parsed:
         redirects = [(op, _subst(t, env)) for op, t in redirects]
         if ok:
             _assignments(words, env)
-        cwd = _command(words, redirects, seg_docs, cwd, ok, res)
+        cwd = _command(words, redirects, seg_docs, cwd, ok, res, dirs)
     return res
 
 
@@ -369,6 +389,7 @@ def _command(
     cwd: str | None,
     ok: bool,
     res: Parsed,
+    dirs: list[str | None],
 ) -> str | None:
     """Interpret one simple command; returns the cwd for the next one."""
     while words and words[0] in _KEYWORDS:  # `do rm x`, `then cp a b`, `done`, `fi`
@@ -402,19 +423,18 @@ def _command(
         else:
             res.ops.append(("untracked", p, True))
 
-    if not ok:  # subshell: cwd unknown, so only a known read-only command is let through
+    if name in ("cd", "pushd", "popd"):
+        return _chdir(name, words[1:], cwd, dirs)
+    if not ok:  # cut by a paren (`$(`, a subshell edge): only a known read-only command passes
         res.unparsed += 1
         if not _read_only(name, words):
             _catch_all(_operands(name, words), "".join(b for _, b in docs), cwd, res)
         return cwd
     if not words or name == "export":
         return cwd
-    if name == "cd":
-        if len(words) == 1 or words[1] in ("-", "~"):
-            return _resolve("~", None) if len(words) == 1 or words[1] == "~" else None
-        return _resolve(words[1], cwd)
     if name == "git":
         rest = words[1:]
+        outer = cwd  # `git -C dir` moves git only, not the shell
         while rest and rest[0].startswith("-"):
             if rest[0] == "-C" and len(rest) > 1:
                 cwd = _resolve(rest[1], cwd)
@@ -434,7 +454,7 @@ def _command(
             _mv_cp("mv", rest[1:], cwd, res)
         elif sub not in GIT_READ_ONLY and sub != "apply":  # `apply --check` only reads
             _catch_all(rest[1:], "", cwd, res)
-        return cwd
+        return outer
     verbs = _PKG_VERBS.get(name)
     sub = next((w for w in words[1:] if not w.startswith("-")), "")
     if name == "pip-compile" or (verbs and (sub in verbs or (name == "yarn" and not sub))):
@@ -459,6 +479,24 @@ def _command(
         body = "" if name == "cat" else "".join(b for _, b in docs)
         _catch_all(_operands(name, words), body, cwd, res)
     return cwd
+
+
+def _chdir(name: str, args: list[str], cwd: str | None, dirs: list[str | None]) -> str | None:
+    """RT-28: cd/pushd/popd. A move we can't follow gives None, so later relative targets stay
+    unresolved instead of landing in the wrong folder."""
+    if name == "popd" and not args and dirs:
+        return dirs.pop()
+    if name == "cd" and not args:
+        return _resolve("~", None)
+    t = args[0] if len(args) == 1 else "-"
+    if name == "popd" or t[:1] in ("-", "+"):
+        dirs.clear()
+        return None
+    if name == "pushd":
+        dirs.append(cwd)
+    if not t.startswith("~") or t == "~" or t.startswith("~/"):
+        return _resolve(t, cwd)
+    return None
 
 
 def _unwrap(words: list[str]) -> list[str]:

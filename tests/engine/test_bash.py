@@ -260,3 +260,35 @@ def test_git_tree_op_names_subcommand() -> None:
 
 def test_code_strings_are_not_globs() -> None:
     assert not any(o[0] == "untrackedglob" for o in ops('python3 -c "print(a[0])"'))
+
+
+def test_cwd_moves_inside_one_command() -> None:  # RT-28
+    assert ops("pushd sub >/dev/null && rm x && popd && rm y") == [
+        ("rm", "/w/p/sub/x", False),
+        ("rm", "/w/p/y", False),
+    ]
+    assert trees("(cd a; (cd b; rm f); rm g); rm h") == [
+        ("untrackedtree", "/w/p/a/b/f"),
+        ("untrackedtree", "/w/p/a/g"),
+        ("rm", "/w/p/h"),
+    ]
+    assert ops("(cd sub; echo hi) > out.txt") == [("untracked", "/w/p/out.txt", True)]
+    assert ops("git -C sub status && rm a.txt") == [("rm", "/w/p/a.txt", False)]
+    assert ops("(cd sub\n# note (x)\ncat > f <<'EOF'\nz\nEOF\n)") == [
+        ("heredoc", "/w/p/sub/f", "z\n", True)
+    ]
+    for cmd in (
+        "cd $(git rev-parse --show-toplevel) && rm f",
+        "cd ~root && rm f",
+        "cd -P sub && rm f",
+        "popd && rm f",
+        "pushd && rm f",
+        "(pushd sub; true); popd && rm f",
+        "f() { cd sub; }; rm f",
+        "(cd sub; case $x in y) ;; esac); rm f",
+    ):
+        r = parse(cmd, CWD)
+        assert r.ops == [] and r.unparsed >= 1, cmd
+    assert ops("pushd $D && rm f && popd && rm g") == [("rm", "/w/p/g", False)]
+    assert ops("cd $D && rm /abs/f") == [("rm", "/abs/f", False)]
+    assert ops("case $x in y) rm f;; esac") == [("rm", "/w/p/f", False)]
