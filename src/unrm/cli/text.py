@@ -36,7 +36,12 @@ def clean_text(s: str) -> str:
 
 
 def local_ts(dt: datetime | None) -> str:
-    return dt.astimezone().strftime("%Y-%m-%d %H:%M:%S") if dt else "—"
+    if dt is None:
+        return "—"
+    try:
+        return dt.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+    except (OverflowError, OSError):  # Windows can't localize dates outside 1970..3000
+        return dt.strftime("%Y-%m-%d %H:%M:%S %Z")
 
 
 def tz_label() -> str:

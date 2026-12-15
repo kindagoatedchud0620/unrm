@@ -275,6 +275,12 @@ def test_many_multi_path_ops_scale(tmp_path: Path) -> None:
                 "message": {"content": [{"type": "tool_result", "tool_use_id": f"w{i}"}]},
             }
         )
+    s_jsonl = proj / "s.jsonl"
+    s_jsonl.write_text("".join(dumps(x) + "\n" for x in out))
+    t0 = time.perf_counter()
+    api.scan(tmp_path / ".claude")  # baseline: the same tree before any Bash ops
+    base = time.perf_counter() - t0
+    n_writes = len(out)
     for i in range(2_000):
         d = f"/w/d{i % 50}"
         cmd = f"rm -rf /q{i} && mv {d}/none{i} /w/r{i}/ && rm {d}/*.x && sed -i s/a/b/ /w/*/f{i}.md"
@@ -302,10 +308,13 @@ def test_many_multi_path_ops_scale(tmp_path: Path) -> None:
                 "toolUseResult": {"stdout": "", "stderr": "", "interrupted": False},
             }
         )
-    (proj / "s.jsonl").write_text("".join(dumps(x) + "\n" for x in out))
+    with s_jsonl.open("a") as f:
+        f.write("".join(dumps(x) + "\n" for x in out[n_writes:]))
     t0 = time.perf_counter()
     idx = api.scan(tmp_path / ".claude")
-    assert time.perf_counter() - t0 < 5
+    # A ratio, not a wall-clock limit: slow runners and old Pythons scale both scans alike.
+    # Linear replay costs ~1.5x the baseline; the quadratic bug (RT-08) cost ~20x.
+    assert time.perf_counter() - t0 < 6 * base
     assert len(idx.files) == 100_000
 
 

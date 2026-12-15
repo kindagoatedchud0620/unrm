@@ -98,8 +98,11 @@ def test_deterministic(name: str, tmp_path: Path) -> None:
                 # backup names hash the absolute path, which contains the temp root
                 key = str(p.relative_to(root)).replace(encode_cwd(str(root)), "R")
                 key = HASH16.sub("H@v", key)
-                data = p.read_bytes().replace(str(root).encode(), b"R")
-                data = data.replace(str(root).replace("/private", "", 1).encode(), b"R")
+                data = p.read_bytes()
+                # the root as written raw, JSON-escaped (Windows backslashes) and as a posix key
+                for r in (str(root), json.dumps(str(root))[1:-1], root.as_posix()):
+                    for form in (r, r.replace("/private", "", 1)):
+                        data = data.replace(form.encode(), b"R")
                 out.append((key, HASH16B.sub(b"H@v", data)))
         return sorted(out)
 

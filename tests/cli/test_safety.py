@@ -273,7 +273,7 @@ def test_partial_suffix_and_markers(tmp_path: Path) -> None:
     plan = plan_restore([v], claude_dir=tmp_path / "c", to=tmp_path / "o")
     assert plan.items[0].partial and plan.items[0].target.name == "big.txt.unrm-partial"
     apply_plan(plan, confirm=yes)
-    assert plan.items[0].target.read_text() == (
+    assert plan.items[0].target.read_text(encoding="utf-8") == (
         "⟪unrm: lines 1–1 unknown⟫\ntwo\n⟪unrm: lines 3–4 unknown⟫\nfive\n"
     )
     bad = ver("/x", b"a\nb\n", quality=Quality.PARTIAL, known_lines=((1, 1),))

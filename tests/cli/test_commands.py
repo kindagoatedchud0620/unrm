@@ -14,6 +14,7 @@ from typer.testing import CliRunner
 
 from unrm.cli import commands as cli
 from unrm.cli.commands import app, parse_time
+from unrm.cli.text import local_ts
 from unrm.engine import api
 from unrm.engine.api import DiskStatus
 
@@ -180,7 +181,7 @@ def test_restore_partial_needs_flag(env) -> None:
     r = run("restore", "/proj/big.txt", "--yes-partial", "--json", "--to", "out")
     assert r.exit_code == 4
     out = work / "out/proj/big.txt.unrm-partial"
-    assert "lines 2–2 unknown" in out.read_text()
+    assert "lines 2–2 unknown" in out.read_text(encoding="utf-8")
 
 
 def test_restore_in_place(env, tmp_path: Path) -> None:
@@ -188,7 +189,7 @@ def test_restore_in_place(env, tmp_path: Path) -> None:
     proj = tmp_path / "proj"
     proj.mkdir()
     (proj / "keep.txt").write_bytes(b"mine")
-    p_new, p_keep = str(proj / "new.txt"), str(proj / "keep.txt")
+    p_new, p_keep = (proj / "new.txt").as_posix(), (proj / "keep.txt").as_posix()  # engine keys
     eng.index.files[p_new] = record(p_new, [ver(p_new, b"new\n")])
     eng.index.files[p_keep] = record(p_keep, [ver(p_keep, b"theirs")], DiskStatus.CHANGED)
     assert run("restore", p_new, "--in-place").exit_code == 2  # needs --project
@@ -506,6 +507,14 @@ def test_parse_time_out_of_range_is_bad_parameter(env, t: str) -> None:
         assert r.exit_code == 2, r.output
         assert isinstance(r.exception, SystemExit), r.exception
         assert "out of range" in r.output and "Traceback" not in r.output
+
+
+def test_local_ts_survives_oserror() -> None:
+    class Edge(datetime):
+        def astimezone(self, tz=None):  # type: ignore[no-untyped-def,override]
+            raise OSError(22, "Invalid argument")  # Windows, outside 1970..3000
+
+    assert local_ts(Edge(1, 1, 1, tzinfo=timezone.utc)).endswith("00:00:00 UTC")
 
 
 @settings(max_examples=500)

@@ -114,7 +114,7 @@ def test_verify_stale_match(tmp_path: Path) -> None:
     t = build("bash_sed_i", tmp_path / "s")
     disk = Path(next(iter(api.scan(t.claude).files)))
     assert api.verify(api.scan(t.claude)).stale_match == 0  # disk differs from best
-    disk.write_text("foo\n")  # the untracked command did not really change it
+    disk.write_bytes(b"foo\n")  # the untracked command did not really change it
     rep = api.verify(api.scan(t.claude))
     assert rep.stale_match == 1 and rep.checked == 0 and rep.percent == 0.0
 

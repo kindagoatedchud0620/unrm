@@ -588,7 +588,7 @@ def symlink_dir(t: Tree) -> None:
     s.write("link/a.txt", "one\n")
     t.files[canon(s.abs("real/a.txt"))] = "one\n"
     s.edit("real/a.txt", "one", "two", original=True)
-    (real / "a.txt").write_text("two\n")
+    (real / "a.txt").write_bytes(b"two\n")  # no CRLF on Windows
     # R: realpath alias table dropped; lexical keys stay separate
     t.expect(s.abs("link/a.txt"), "exact", content="one\n", disk="changed")
     t.expect(s.abs("real/a.txt"), "exact", content="two\n", disk="match")

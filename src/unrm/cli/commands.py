@@ -6,6 +6,7 @@ from __future__ import annotations
 import fnmatch
 import json
 import os
+import posixpath
 import re
 import shlex
 import sys
@@ -99,7 +100,7 @@ def parse_time(value: str | None, now: datetime | None = None) -> datetime | Non
             if dt.tzinfo is None:
                 dt = dt.astimezone()  # naive = local time
             dt = dt.astimezone(timezone.utc)
-    except OverflowError:
+    except (OverflowError, OSError):  # Windows: OSError from astimezone() outside 1970..3000
         raise typer.BadParameter(f"time out of range: {value!r}") from None
     except ValueError as e:
         if "range" in str(e) or "must be in" in str(e):
@@ -186,8 +187,16 @@ def _matches(path: str, pattern: str) -> bool:
         return fnmatch.fnmatchcase(path, pattern)
     if path == pattern:
         return True
-    full = os.path.normpath(os.path.abspath(pattern)).replace(os.sep, "/")
-    return path == full or path.startswith(full.rstrip("/") + "/")
+    return any(path == k or path.startswith(k.rstrip("/") + "/") for k in _keys(pattern))
+
+
+def _keys(arg: str) -> list[str]:
+    """Log keys a user path may mean: its absolute form, and as typed when it starts with "/"
+    (on Windows that is not absolute, but logs written on a POSIX machine use such keys)."""
+    keys = [os.path.normpath(os.path.abspath(arg)).replace(os.sep, "/")]
+    if arg.startswith("/"):
+        keys.append(posixpath.normpath(arg))
+    return keys
 
 
 _best_label = best_label
@@ -336,8 +345,8 @@ def _lookup(index: Index, arg: str, project: Path | None = None) -> tuple[list[F
     --project filters first, so a suffix unique under it isn't called ambiguous."""
     files = list(index.files.values())
     if project is not None:
-        pre = os.path.abspath(project).replace(os.sep, "/").rstrip("/") + "/"
-        files = [r for r in files if r.path.startswith(pre)]
+        pres = tuple(k.rstrip("/") + "/" for k in _keys(project.as_posix()))
+        files = [r for r in files if r.path.startswith(pres)]
     recs = [r for r in files if _matches(r.path, arg)]
     if recs or _has_glob(arg):
         return recs, False
@@ -358,7 +367,7 @@ def _ambiguous(c: Ctx, arg: str, recs: list[FileRecord]) -> None:
 
 def _find_one(c: Ctx, index: Index, path: str, project: Path | None = None) -> FileRecord:
     recs, _ = _lookup(index, path, project)
-    exact = [r for r in recs if r.path in (path, os.path.abspath(path))]
+    exact = [r for r in recs if r.path in (path, *_keys(path))]
     if len(exact) == 1 or len(recs) == 1:
         return (exact or recs)[0]
     if not recs:

@@ -221,7 +221,7 @@ async def test_partial_needs_second_confirm_and_ok_count(real_safety) -> None:
         await pilot.press("y")
         title = str(app.screen.query_one("#restore-title").render())
         assert "(2 ok, 1 skipped, 0 errors)" in title
-        results = {r[0].rsplit("/", 1)[-1]: r[3] for r in _plan_rows(app)}
+        results = {Path(r[0]).name: r[3] for r in _plan_rows(app)}  # either separator
         assert results["b.txt.unrm-partial"] == "skipped" and results["a.txt"] == "ok"
         assert not list(real_safety.rglob("*.unrm-partial"))
         await pilot.press("escape", "r")
