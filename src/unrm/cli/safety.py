@@ -326,10 +326,13 @@ def plan_restore(
             )
     final = [i for i in items if i is not None]
     root_id = None
-    with contextlib.suppress(OSError):
-        st = os.stat(root) if in_place else os.lstat(root)
-        if stat.S_ISDIR(st.st_mode):
-            root_id = (st.st_dev, st.st_ino)
+    # a fresh root is created by our own mkdir (it fails if the name is taken), so an id read
+    # here could only belong to someone else's folder made since the free-name check (RT-35)
+    if not fresh:
+        with contextlib.suppress(OSError):
+            st = os.stat(root) if in_place else os.lstat(root)
+            if stat.S_ISDIR(st.st_mode):
+                root_id = (st.st_dev, st.st_ino)
     anchor = None
     if not in_place and not fresh and root_id is None:
         anchor = _anchor(root)

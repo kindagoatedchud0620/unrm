@@ -176,6 +176,24 @@ def test_same_second_plans_both_apply(tmp_path: Path, monkeypatch: pytest.Monkey
     )
 
 
+def test_fresh_root_created_during_planning_moves_to_next(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another restore creates <ts> between our free-name check and the end of planning."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "unrm-restored" / "20261211-101010").mkdir(parents=True)
+    import unrm.cli.safety as safety_mod
+
+    monkeypatch.setattr(safety_mod.os.path, "lexists", lambda p: False)  # check ran too early
+    plan = plan_restore([ver("/p/a.txt")], claude_dir=tmp_path / "c", now="20261211-101010")
+    monkeypatch.undo()
+    monkeypatch.chdir(tmp_path)
+    res = apply_plan(plan, confirm=yes)
+    assert not res[0].error, res[0].error
+    assert plan.root.name == "20261211-101010-2"
+    assert res[0].target.read_bytes() == b"hello\n"
+
+
 @pytest.mark.parametrize("squat", ["dir", pytest.param("symlink", marks=posix_only)])
 def test_fresh_root_taken_meanwhile_moves_to_next(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, squat: str
