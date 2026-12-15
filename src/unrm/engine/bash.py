@@ -458,6 +458,8 @@ def _command(
                 res.ops.append(("tree", root, sub))
         elif sub == "mv":
             _mv_cp("mv", rest[1:], cwd, res)
+        elif sub == "clean":  # named paths taint those trees; a dry or interactive run, nothing
+            _catch_all(_git_clean(rest[1:]) or [], "", cwd, res)
         elif sub not in GIT_READ_ONLY and sub != "apply":  # `apply --check` only reads
             _catch_all(rest[1:], "", cwd, res)
         return outer
@@ -592,7 +594,35 @@ def _git_repo_wide(sub: str, args: list[str]) -> bool:
     if sub == "checkout":  # `checkout <branch>`; `checkout -- f` / `checkout -b new` name no files
         ops = [a for a in args if not a.startswith("-")]
         return "--" not in args and not (args[:1] in (["-b"], ["-B"]) and len(ops) == 1)
+    if sub == "clean":  # bare `git clean -fd` names no files, so it covers every path under the cwd
+        return _git_clean(args) == []
     return False
+
+
+def _git_clean(args: list[str]) -> list[str] | None:
+    """git clean path operands, or None for a dry or interactive run (it removes nothing)."""
+    paths: list[str] = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        i += 1
+        if a == "--":
+            return paths + args[i:]
+        if a in ("--dry-run", "--interactive"):
+            return None
+        if a in ("--exclude", "--pathspec-from-file"):
+            i += 1  # the value is a pattern/file, not a target
+        elif a.startswith("--"):
+            continue
+        elif a.startswith("-"):
+            # `-e` takes a value: the rest of the cluster or the next word
+            flags, e, val = a[1:].partition("e")
+            if set(flags) & {"n", "i"}:
+                return None
+            i += 1 if e and not val else 0
+        else:
+            paths.append(a)
+    return paths
 
 
 def _read_only(name: str, words: list[str]) -> bool:

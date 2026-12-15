@@ -106,6 +106,37 @@ def test_repo_wide_git_commands() -> None:
     assert ("tree", "/w/p") not in trees("git status")
 
 
+def test_git_clean_flags() -> None:
+    bare = [("tree", "/w/p", "clean")]
+    for cmd in (
+        "git clean -fd",
+        "git clean -fdx",
+        "git clean -ffdx",
+        "git clean -xdf",
+        "git clean -fd -e build",
+        "git clean -fdebuild",
+        "git clean -fde build",
+        "git clean -fd --exclude build",
+        "git clean -fd --exclude=build",
+        "git clean -enode -f",
+    ):
+        assert ops(cmd) == bare, cmd
+    assert ops("git -C sub clean -fd") == [("tree", "/w/p/sub", "clean")]
+    for cmd in (
+        "git clean -n",
+        "git clean --dry-run -fdx",
+        "git clean -nfd",
+        "git clean -fdn src",
+        "git clean -i",
+        "git clean --interactive -fd",
+        "git clean -n src",
+    ):
+        assert ops(cmd) == [], cmd
+    assert ops("git clean -f src") == [("untrackedtree", "/w/p/src")]
+    assert ops("git clean -fd -- src") == [("untrackedtree", "/w/p/src")]
+    assert parse("git clean -fd", None).unparsed == 1
+
+
 def test_package_managers_touch_manifests() -> None:
     got = {o[1] for o in ops("npm install left-pad") if o[0] == "untracked"}
     assert {"/w/p/package.json", "/w/p/package-lock.json", "/w/p/yarn.lock"} <= got

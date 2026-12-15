@@ -81,6 +81,12 @@ def test_mv_tracked_source_still_carries_state(tmp_path: Path) -> None:
         "git checkout other-branch",
         "git switch dev",
         "git pull",
+        "git clean -fd",
+        "git clean -fdx",
+        "git clean -ffdx",
+        "git clean -xdf",
+        "git -C sub clean -fd",
+        "git clean -fd sub",
     ],
 )
 def test_git_worktree_rewrites_untrack_repo_files(tmp_path: Path, cmd: str) -> None:
@@ -88,7 +94,9 @@ def test_git_worktree_rewrites_untrack_repo_files(tmp_path: Path, cmd: str) -> N
     s = t.session()
     s.write("sub/d.txt", "d\n")
     s.bash(cmd)
-    assert rec_of(scan(t), s.abs("sub/d.txt")).versions[-1].quality is api.Quality.UNKNOWN
+    rec = rec_of(scan(t), s.abs("sub/d.txt"))
+    assert rec.versions[-1].quality is api.Quality.UNKNOWN
+    assert rec.stale_by is not None and rec.stale_by.command == cmd
 
 
 # RT-03 ---------------------------------------------------------------------------------
@@ -105,7 +113,18 @@ def test_dir_operand_taints_children(tmp_path: Path, cmd: str) -> None:
     assert rec_of(scan(t), s.abs("src/e.py")).versions[-1].quality is api.Quality.UNKNOWN
 
 
-@pytest.mark.parametrize("cmd", ["cd src", "cd src && ls", "ls src/", "git add ."])
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "cd src",
+        "cd src && ls",
+        "ls src/",
+        "git add .",
+        "git clean -n src",
+        "git clean --dry-run -fdx",
+        "git clean -i",
+    ],
+)
 def test_cd_and_read_only_dir_operands_do_not_taint(tmp_path: Path, cmd: str) -> None:
     t = Tree(tmp_path)
     s = t.session()
