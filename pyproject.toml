@@ -23,6 +23,11 @@ dependencies = [
     "orjson>=3.9",
 ]
 
+[project.urls]
+Homepage = "https://github.com/kindagoatedchud0620/unrm"
+Issues = "https://github.com/kindagoatedchud0620/unrm/issues"
+Changelog = "https://github.com/kindagoatedchud0620/unrm/blob/main/CHANGELOG.md"
+
 [project.scripts]
 unrm = "unrm.cli:main"
 
