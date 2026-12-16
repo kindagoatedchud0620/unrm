@@ -738,8 +738,11 @@ def restore_cmd(
 ) -> None:
     """Rebuild files into a fresh ./unrm-restored/<time>/ folder (or --to / --in-place)."""
     c = _get(ctx, as_json)
+    # The shell leaves ~ unexpanded after `=`; expand only the user's own options, never log paths.
+    project = project.expanduser() if project else None
+    to = to.expanduser() if to else None
     if in_place and project is None:
-        raise typer.BadParameter("--in-place requires --project", param_hint="--project")
+        _fail(c, USAGE, "--in-place needs --project <folder>, e.g. --project .")
     if in_place and to is not None:
         raise typer.BadParameter("--in-place and --to can't be combined", param_hint="--to")
     if force and not dry_run and not _stdin_is_tty():

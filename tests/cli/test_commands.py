@@ -204,6 +204,33 @@ def test_restore_in_place(env, tmp_path: Path) -> None:
     assert r.exit_code == 1  # exists only: nothing written, not a safety refusal
 
 
+def test_restore_expands_tilde_in_project_and_to(
+    env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work, eng = env
+    home = tmp_path / "home"
+    (home / "x").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))  # Windows' expanduser reads this
+    p = paths.canon((home / "x" / "new.txt").as_posix()) or ""
+    eng.index.files[p] = record(p, [ver(p, b"new\n")])
+    r = run("restore", p, "--in-place", "--project=~/x", "--json")
+    assert r.exit_code == 0, r.output
+    assert [i["action"] for i in js(r)["items"]] == ["create"]
+    assert (home / "x" / "new.txt").read_bytes() == b"new\n"
+    r = run("restore", "/proj/src/gone.py", "--to=~/out", "--json")
+    assert r.exit_code == 0, r.output
+    assert (home / "out" / "proj" / "src" / "gone.py").is_file()
+    assert not (work / "~").exists()
+
+
+def test_in_place_without_project_says_how(env) -> None:
+    r = run("restore", "x", "--in-place")
+    assert r.exit_code == 2
+    assert "--in-place needs --project <folder>, e.g. --project ." in r.stderr
+    assert "Invalid value" not in r.output
+
+
 def test_restore_force_without_tty_refused(env, tmp_path: Path) -> None:
     r = run("restore", "/proj/src/gone.py", "--force", "--to", str(tmp_path / "o"))
     assert r.exit_code == 3
