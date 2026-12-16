@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+
 from unrm.engine.bash import parse
 
 CWD = "/w/p"
@@ -368,3 +370,15 @@ def test_env_chdir_moves_only_the_command() -> None:
     assert ("untracked", "/w/p/out.txt", True) in ops("env -C sub ls > out.txt")
     assert ops("uv run --directory sub rm a.txt") == [("rm", "/w/p/sub/a.txt", False)]
     assert ops("env -C $D rm a.txt") == [("anywhere", "a.txt", False)]
+
+
+def test_unrm_itself_and_bare_home_operands_do_not_taint() -> None:
+    # newcomer test drive: `unrm restore --dry-run ~` marked every file under home unknown
+    home = os.path.expanduser("~")
+    assert ops("unrm list --project ~") == []
+    assert ops("unrm restore --dry-run ~") == []
+    assert ops("unrm restore src --to /tmp/out") == []
+    assert ("untrackedtree", "/w/p/src") in ops("unrm restore src --in-place --project .")
+    assert ops("du -sh ~") == []  # an unknown tool reading all of home
+    assert not any(o[0] == "untrackedtree" for o in ops("frobnicate /"))
+    assert ("untrackedtree", f"{home}/proj") in ops("frobnicate ~/proj")

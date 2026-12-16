@@ -156,6 +156,13 @@ def partial_text(state: State) -> str:
     return "".join(lines[n] + ("" if n == no_nl else "\n") for n in sorted(lines))
 
 
+def _fixed(pattern: str) -> str:
+    """The folder part of a glob pattern before its first wildcard component."""
+    parts = pattern.split("/")
+    i = next((i for i, part in enumerate(parts) if _GLOB.search(part)), len(parts))
+    return "/".join(parts[:i]) or "/"
+
+
 def _top_folder(path: str, root: str) -> str | None:
     """root/<first folder> when path lies in a folder below root, else None (bug 1)."""
     rest = path[len(root.rstrip("/")) + 1 :] if under(path, root) else ""
@@ -377,6 +384,14 @@ def run(events: Iterable[Ev]) -> dict[str, PathLog]:
         _seal(log, drafts)
         log.drafts += drafts
 
+    def named_hits(pk: str) -> list[str]:
+        """A path a script names and all below it; a glob pattern (`src/**/*.py`) names the files
+        under its fixed folder whose name matches its last part."""
+        if not _GLOB.search(pk):
+            return subtree(pk)
+        name = re.compile(translate(pk.rsplit("/", 1)[-1])).match
+        return [g for g in subtree(_fixed(pk)) if name(g[g.rindex("/") + 1 :])]
+
     def script_hits(ev: Ev) -> list[str]:
         """Tracked paths a script run may have changed: what its exact text (at run time) names,
         else everything under the folder it ran in (only its direct files when that folder is
@@ -386,8 +401,11 @@ def run(events: Iterable[Ev]) -> dict[str, PathLog]:
         slog = logs.get(sk) if sk else None
         text = slog.state[1] if slog is not None and slog.state[0] == "E" else None
         named = script_paths(text, ev.path or "") if text is not None else None
+        pk = group_key(ev.path or "")
+        covers = [_fixed(group_key(p)) for p in named or () if _GLOB.search(p)]
+        if shallow and any(f == pk or under(pk, f) for f in covers):
+            named = None  # from home, a pattern over all of home narrows nothing: home rule
         if named is None:
-            pk = group_key(ev.path or "")
             if not shallow:
                 hits = subtree(pk)
             else:  # run from home: its direct files, and the top folder the script lives in
@@ -396,7 +414,7 @@ def run(events: Iterable[Ev]) -> dict[str, PathLog]:
                 if top:
                     hits = sorted({*hits, *subtree(top)})
         else:
-            hits = sorted({g for p in named for g in subtree(group_key(p))})
+            hits = sorted({g for p in named for g in named_hits(group_key(p))})
         return [g for g in hits if g != sk]
 
     def derived(ev: Ev, kind: str, path: str, data: Any = None, note: str | None = None) -> Ev:

@@ -756,6 +756,8 @@ def _read_only(name: str, words: list[str]) -> bool:
     sub = next((w for w in args if not w.startswith("-")), "")
     if name in _READ_ONLY_TOOLS or (name == "tsc" and "--noEmit" in args):
         return True
+    if name == "unrm":  # only an in-place restore writes where its operands point
+        return not ("restore" in args and "--in-place" in args)
     if name == "ruff":
         return (sub == "check" and not fix) or (
             sub == "format" and bool({"--check", "--diff"} & set(args))
@@ -868,13 +870,27 @@ _DYNAMIC_PATHS = re.compile(
 )
 
 
+_GLOB_CALL = re.compile(
+    r"""(?:\bPath\(\s*(['"])([^'"\n]*)\1\s*\)\s*\.)?(?:\bglob\.)?(r?glob|iglob)\(\s*(['"])([^'"\n]+)\4"""
+)
+_IMPORT_GLOB = re.compile(r"\bimport\s+glob\b|\bfrom\s+glob\s+import\b")
+
+
 def script_paths(text: str, cwd: str) -> list[str] | None:
     """Paths a script's text names, resolved against the folder it ran in, or None when it may
     touch anything there (it names "." or builds paths at run time). shortcut: a path assembled
     from pieces (`d + "/x"`) is missed; upgrade by tracing string building if it costs exacts."""
+    out: list[str] = []
+    # a walk with a literal pattern (`Path('src').rglob('*.py')`, `glob.glob('**/*.md')`) names
+    # every match: keep it as a pattern and judge the rest of the text without it
+    for m in _GLOB_CALL.finditer(text):
+        base = m.group(2) or "."
+        pat = _resolve(posixpath.join(base, m.group(5)), cwd)
+        if pat is not None:
+            out.append(pat)
+    text = _GLOB_CALL.sub(" ", _IMPORT_GLOB.sub(" ", text))
     if _DYNAMIC_PATHS.search(text):
         return None
-    out: list[str] = []
     for w in _fragments(text)[:_MAX_FRAGMENTS]:
         if w in (".", "./"):
             return None
@@ -890,21 +906,26 @@ def _fragments(text: str) -> list[str]:
     return [t for t in _RUN.findall(text) if "." in t or "/" in t]
 
 
+_HOME = canon(os.path.expanduser("~")) or "/"
+
+
 def _catch_all(words: list[str], body: str, cwd: str | None, res: Parsed) -> None:
     """R4: an unknown command may write any path it names; mark them (soft) untracked."""
     seen: set[str] = set()
     # RT-03: a plain operand may be a directory the command rewrites (`black src/`, `prettier
     # -w .`), so it taints every tracked path under it.
-    # shortcut: unrm never reads script bodies, so a script run by file (`python x.py`, `./x.sh`,
-    # an unknown `python -m` module; see _tree_writer) taints the whole cwd tree, even when it only
-    # reads, and misses files it writes outside its cwd. Upgrade: add read-only tools to
-    # _READ_ONLY_TOOLS when they cost real exacts; read a logged script body if `unrm verify`
-    # shows drift outside the cwd.
+    # A bare home or root operand (`du -sh ~`) is far likelier read than rewritten whole, and
+    # would mark every file unknown: counted unparsed instead.
+    # shortcut: a script run by file (see _tree_writer) taints its cwd tree unless replay knows its
+    # text; add read-only tools to _READ_ONLY_TOOLS when they cost real exacts.
     # The value of an option that only sets a working dir (`--cwd .`) is not a target tree.
     for i, w in enumerate(words):
         cwd_val = i > 0 and words[i - 1] in _CWD_OPTS
         p = None if w.startswith("-") or cwd_val else _resolve(w, cwd)
-        if p is not None and p != "/" and p not in seen:
+        if p is not None and (p == "/" or p == _HOME or _HOME.startswith(p.rstrip("/") + "/")):
+            res.unparsed += 1
+            continue
+        if p is not None and p not in seen:
             seen.add(p)
             # RT-19: a glob operand taints the tracked paths it matches (and under them)
             # (only path-like words: `-c "print(a[0])"` code is not a glob)

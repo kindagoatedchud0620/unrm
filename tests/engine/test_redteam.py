@@ -1083,6 +1083,46 @@ def test_known_script_building_paths_taints_the_tree(tmp_path: Path, body: str) 
     assert _stale(idx, s, "sub/b.txt"), body
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        "import pathlib\nfor p in pathlib.Path('src').rglob('*.py'):\n    p.write_text('')\n",
+        "import glob\nfor p in glob.glob('**/*.py', recursive=True):\n    open(p, 'w')\n",
+        "import pathlib\nfor p in pathlib.Path('.').glob('src/*.py'):\n    p.write_text('')\n",
+    ],
+)
+def test_script_walking_one_pattern_taints_only_matches(tmp_path: Path, body: str) -> None:
+    # newcomer test drive: rglob('*.py') marked notes/todo.md stale too, so its later `mv`
+    # lost an exact copy; a literal glob pattern narrows the taint to matching names
+    t = Tree(tmp_path)
+    s = t.session()
+    s.write("src/a.py", "v1\n")
+    s.write("notes/todo.md", "v1\n")
+    s.write("gen.py", body)
+    s.bash("python gen.py")
+    idx = scan(t)
+    assert _stale(idx, s, "src/a.py") and not _stale(idx, s, "notes/todo.md"), body
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "import glob\nfor p in glob.glob('**/*', recursive=True):\n    pass\n",
+        "import glob\nfor p in glob.glob('/tmp/*.txt'):\n    pass\n",
+    ],
+)
+def test_glob_script_from_home_keeps_the_home_rule(tmp_path: Path, body: str) -> None:
+    # a pattern whose fixed folder is the run folder or above can't narrow a home run
+    t = Tree(tmp_path)
+    s = t.session(cwd=str(tmp_path))
+    s.write("top.txt", "v1\n")
+    s.write("proj/a.txt", "v1\n")
+    s.write("gen.py", body)
+    s.bash("python gen.py")
+    idx = scan(t)
+    assert not _stale(idx, s, "proj/a.txt"), body
+
+
 def test_unknown_or_partial_script_taints_the_tree(tmp_path: Path) -> None:
     t = Tree(tmp_path)
     s = t.session()
