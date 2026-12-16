@@ -705,6 +705,11 @@ def _stdout_is_tty() -> bool:
     return sys.stdout.isatty()
 
 
+def _in_git_tree(path: Path) -> bool:
+    """A .git folder or file (worktree, submodule) at or above path."""
+    return any(os.path.exists(p / ".git") for p in (path, *path.parents))
+
+
 def _restore_select(
     c: Ctx, index: Index, paths: list[str], project: Path | None
 ) -> list[FileRecord]:
@@ -838,6 +843,10 @@ def restore_cmd(
         _emit_json(c, _plan_json(plan, items, dry_run))
     else:
         _print_plan(c, plan, items, dry_run)
+    if not dry_run and plan.fresh and os.path.isdir(plan.root) and _in_git_tree(plan.root.parent):
+        c.err.print(
+            "unrm: output is inside a git repo; add unrm-restored/ to .gitignore or use --to"
+        )
     raise typer.Exit(_restore_code(items))
 
 

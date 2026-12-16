@@ -332,6 +332,45 @@ def test_restore_lost_race_reports_new_root(env, monkeypatch: pytest.MonkeyPatch
     assert list((work / "unrm-restored" / "fixed").iterdir()) == []
 
 
+GIT_HINT = "add unrm-restored/ to .gitignore or use --to"
+
+
+@pytest.mark.parametrize("kind", ["dir", "file"])
+def test_restore_hints_gitignore_in_git_tree(
+    env, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    work, _ = env
+    if kind == "dir":
+        (work / ".git").mkdir()
+    else:  # worktrees and submodules have a .git file
+        (work / ".git").write_text("gitdir: /nowhere\n")
+    sub = work / "a" / "b"
+    sub.mkdir(parents=True)
+    monkeypatch.chdir(sub)  # the walk has to go up to find .git
+    r = run("restore", "/proj/src/gone.py")
+    assert r.exit_code == 0, r.output
+    assert r.stderr.count(GIT_HINT) == 1
+    assert GIT_HINT not in r.stdout
+    r = run("restore", "/proj/src/gone.py", "--json")
+    assert r.exit_code == 0, r.output
+    assert "root" in js(r)
+    assert GIT_HINT not in r.stdout
+    assert GIT_HINT in r.stderr
+
+
+def test_restore_no_git_hint_when_not_needed(env) -> None:
+    work, _ = env
+    r = run("restore", "/proj/src/gone.py")
+    assert r.exit_code == 0, r.output
+    assert GIT_HINT not in r.stderr
+    (work / ".git").mkdir()
+    r = run("restore", "/proj/src/gone.py", "--dry-run")
+    assert GIT_HINT not in r.stdout and GIT_HINT not in r.stderr
+    r = run("restore", "/proj/src/gone.py", "--to", str(work / "out"))
+    assert r.exit_code == 0, r.output
+    assert GIT_HINT not in r.stderr
+
+
 def test_restore_loads_held_back_content(env, monkeypatch: pytest.MonkeyPatch) -> None:
     work, eng = env
     p = "/proj/lazy.txt"
