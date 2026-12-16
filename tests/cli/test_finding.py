@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -194,6 +195,25 @@ def test_glob_rules(fake, pattern: str, want: list[str]) -> None:
     r = run("list", "--glob", pattern, "--json")
     assert r.exit_code == (0 if want else 1), r.output
     assert paths_of(r) == want
+
+
+@pytest.mark.parametrize("prefix", ["", "/w/proj/"])
+def test_glob_many_globstars_fast(fake, prefix: str) -> None:
+    # HANDOFF item 16: 20 "**/" used to mean 2**20 patterns per path
+    t0 = time.perf_counter()
+    r = run("list", "--glob", prefix + "**/" * 20 + "README.md", "--json")
+    assert time.perf_counter() - t0 < 1
+    assert r.exit_code == 0, r.output
+    assert paths_of(r) == READMES
+
+
+def test_glob_globstar_cap(fake) -> None:
+    r = run("list", "--glob", "a/**/" * 7 + "x", "--json")
+    assert r.exit_code == 2, r.output
+    d = json.loads(r.stdout)
+    assert d["code"] == 2
+    assert "**/" in d["error"]
+    assert run("list", "--glob", "a/**/" * 6 + "x", "--json").exit_code == 1  # the cap itself runs
 
 
 @pytest.mark.parametrize(

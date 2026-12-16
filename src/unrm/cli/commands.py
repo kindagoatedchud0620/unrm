@@ -245,10 +245,17 @@ def _is_abs(p: str) -> bool:
     return p.startswith("/") or bool(re.match(r"^[A-Za-z]:", p))
 
 
+# each separate "**/" doubles the fnmatch patterns tried; 2**6 = 64 per path is the bound
+_MAX_GLOBSTARS = 6
+
+
 def _glob(path: str, pattern: str) -> bool:
     """fnmatchcase ("*" also crosses "/"), where each "**/" may also match zero folders."""
-    # shortcut: tries 2**n patterns for n "**/"; fine for typed globs, else build one regex
-    parts = pattern.split("**/")
+    # shortcut: tries 2**n patterns for n separate "**/", so n is capped at _MAX_GLOBSTARS;
+    # an exact DP matcher would lift the cap (one (?:.*/)? regex backtracks worse, measured)
+    parts = re.sub(r"(?:\*\*/)+", "**/", pattern).split("**/")  # "**/**/" means "**/"
+    if len(parts) - 1 > _MAX_GLOBSTARS:
+        raise typer.BadParameter(f"a glob may have at most {_MAX_GLOBSTARS} separate **/ parts")
     return any(
         fnmatch.fnmatchcase(path, "".join(p + s for p, s in zip(parts, (*seps, ""), strict=True)))
         for seps in itertools.product(("*/", ""), repeat=len(parts) - 1)
