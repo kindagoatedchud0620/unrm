@@ -942,6 +942,26 @@ def test_unfollowable_cd_then_relative_write_is_never_exact(tmp_path: Path, cmd:
     assert rec_of(idx, s.abs("other/z.txt")).stale_by is None
 
 
+@pytest.mark.parametrize(
+    "rel", [".claude/settings.local.json", ".claude/settings.json", ".claude/plugins.json"]
+)
+def test_files_claude_code_rewrites_are_never_plain_exact(tmp_path: Path, rel: str) -> None:
+    # bug 7 (field test cp mismatch): Claude Code itself rewrites its settings files (e.g. an
+    # "always allow" click), outside any tool call; a copy of one must not inherit an exact label
+    t = Tree(tmp_path)
+    s = t.session()
+    s.write(rel, '{"a": 1}\n')
+    s.write("notes.json", '{"n": 1}\n')
+    s.bash(f"cp {rel} backup.json")
+    idx = scan(t)
+    rec = rec_of(idx, s.abs(rel))
+    assert rec.best is not None and rec.best.quality is api.Quality.EXACT
+    assert rec.stale_by is not None and "Claude Code" in (rec.stale_by.note or "")
+    copy = rec_of(idx, s.abs("backup.json"))
+    assert copy.best is None or copy.best.quality is not api.Quality.EXACT
+    assert rec_of(idx, s.abs("notes.json")).stale_by is None
+
+
 # fix-plan #9 (SE#2): scripts run by file name ------------------------------------------
 
 

@@ -71,6 +71,9 @@ _MISSING = object()
 READ_LINE_CAP = 2000
 DUP_CONFLICT = "a duplicate record with the same id but different content was ignored"
 LOSSY_READ = "read showed replacement characters; file is probably not UTF-8"
+# files Claude Code rewrites on its own (settings, its JSON state), outside any tool call
+_REWRITTEN = re.compile(r"/\.claude/[^/]+\.json$")
+REWRITTEN = "Claude Code itself rewrites this file (e.g. settings changes); state unknown"
 LOSSY_EDIT = "edited text showed replacement characters; file is probably not UTF-8, state unknown"
 _CUT_MARKS = ("[truncated]", "... (truncated)")
 
@@ -442,6 +445,21 @@ class Scanner:
 
         def ev(kind: str, path: str | None, source: Source, data: Any = None, **kw: Any) -> None:
             evs.append(Ev(kind, path, source, data, ts, origin, confirmed, ots=ots, **kw))
+            if path and kind in ("full", "edit", "range") and _REWRITTEN.search(path):
+                # bug 7: Claude Code itself may rewrite this file any time after this state
+                evs.append(
+                    Ev(
+                        "unknown",
+                        path,
+                        source,
+                        None,
+                        ts,
+                        origin,
+                        confirmed,
+                        ots=ots,
+                        note=REWRITTEN,
+                    )
+                )
 
         if name in ("Write", "Edit", "MultiEdit"):
             p = self._path(_s(tur_d, "filePath") or _s(inp, "file_path") or _s(inp, "path"), cwd)
