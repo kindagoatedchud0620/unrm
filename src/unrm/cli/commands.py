@@ -42,7 +42,7 @@ from unrm.cli.text import (
 )
 from unrm.engine import api
 from unrm.engine.api import DiskStatus, FileRecord, Filter, Index, Quality, Version
-from unrm.engine.paths import canon, group_key, under
+from unrm.engine.paths import canon, group_key, is_windows, under
 
 OK, NOTHING, USAGE, REFUSED, PARTIAL_ONLY = 0, 1, 2, 3, 4
 
@@ -244,6 +244,14 @@ def _within(path: str, keys: list[str]) -> bool:
     """path is one of keys or inside one, compared as group_key like the engine."""
     g = group_key(path)
     return any(g == k or under(g, k) for k in map(group_key, keys))
+
+
+def _spellings(rec: FileRecord) -> int:
+    """How many log keys paths.group_key merged into rec (RT-15)."""
+    if is_windows(rec.path):  # Windows paths fold everywhere; drive-letter case varies
+        return 1
+    # core._record keeps the record's events on _unrm_evs; each has its own canonical log key
+    return len({e.path for e in getattr(rec, "_unrm_evs", ()) if e.path})
 
 
 def _matcher(arg: str) -> Callable[[str], bool]:
@@ -733,6 +741,11 @@ def restore_cmd(
         elif v is r.best and r.stale_by:
             notes[r.path] = [stale_note(r) or ""]
         notes.setdefault(r.path, []).extend(warning_notes(v))
+        if (k := _spellings(r)) > 1:
+            notes[r.path].append(
+                f"merged from {k} log spellings that differ only by case/Unicode form "
+                "(separate files if the logs come from Linux)"
+            )
         versions.append(safety.with_content(r, v))
     try:
         plan = safety.plan_restore(
@@ -853,15 +866,23 @@ def _retention(days: int | None, is_default: bool) -> str:
 def doctor_cmd(ctx: typer.Context, as_json: JsonOpt = False) -> None:
     """Where the logs are, how far back they go, and what may limit recovery."""
     c = _get(ctx, as_json)
-    dups = 0
+    dups = merged = 0
     if (c.claude_dir / "projects").is_dir():
         from unrm.engine import core  # private path: reuse our scan instead of scanning twice
 
         index = _scan(c)
         dups = index.stats.skipped.get("dup_conflict", 0)
+        merged = sum(_spellings(x) > 1 for x in index.files.values())
         r = core.doctor(c.claude_dir, index=index)
     else:
         r = api.doctor(c.claude_dir)
+    warnings = list(r.warnings)
+    if merged:
+        warnings.append(
+            f"{merged} file(s) appear in the logs under spellings that differ only by case or "
+            "Unicode form; unrm merges them as macOS/Windows do, so if the logs come from "
+            "Linux they may be separate files"
+        )
     data = {
         "claude_dir": str(r.claude_dir),
         "projects_dir_exists": r.projects_dir_exists,
@@ -874,7 +895,7 @@ def doctor_cmd(ctx: typer.Context, as_json: JsonOpt = False) -> None:
         "cleanup_period_days": r.cleanup_period_days,
         "cleanup_is_default": r.cleanup_is_default,
         "file_history_missing_backups": r.file_history_missing_backups,
-        "warnings": r.warnings,
+        "warnings": warnings,
         "dup_conflicts": dups,
     }
     if c.json or as_json:
@@ -899,7 +920,7 @@ def doctor_cmd(ctx: typer.Context, as_json: JsonOpt = False) -> None:
     for k, v in lines:
         c.out.print(f"{k}: {_e(v)}")
     c.out.print(tz_label(), style="dim")
-    for w in r.warnings:
+    for w in warnings:
         c.out.print(f"[yellow]warning:[/] {_e(w)}")
 
 

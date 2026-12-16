@@ -209,3 +209,33 @@ def test_hint_finds_files(fake) -> None:
 def test_project_case_follows_engine(fake) -> None:
     r = run("list", "--project", "/W/PROJ/src", "--json")
     assert r.exit_code == (0 if paths.FOLD else 1)
+
+
+# --- RT-15: log keys that differ only by case ---
+
+
+@pytest.mark.parametrize("fold", [True, False])
+def test_case_merged_keys_warned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fold: bool
+) -> None:
+    monkeypatch.setattr(paths, "FOLD", fold)  # True = Linux logs read on macOS/Windows
+    t = Tree(tmp_path / "t")
+    s = t.session(cwd="/proj")  # POSIX keys on every host
+    s.write("README", "upper\n")
+    s.write("readme", "lower\n")
+    t.finish()
+    monkeypatch.setenv("UNRM_CLAUDE_DIR", str(t.claude))
+    monkeypatch.chdir(tmp_path)
+
+    r = run("doctor", "--json")
+    assert r.exit_code == 0
+    warned = [w for w in json.loads(r.stdout)["warnings"] if "differ only by case" in w]
+    assert len(warned) == fold
+    if fold:
+        assert warned[0].startswith("1 file(s) ") and "Linux" in warned[0]
+    assert ("differ only by case" in " ".join(run("doctor").stdout.split())) is fold
+
+    r = run("restore", "/proj/readme", "--dry-run", "--json")
+    assert r.exit_code == 0
+    reason = json.loads(r.stdout)["items"][0]["reason"] or ""
+    assert ("merged from 2 log spellings" in reason) is fold

@@ -107,8 +107,9 @@ No finding writes outside the output root or into the claude dir. The worst prob
   - Test idea: `test_in_place_never_overwrites` (if CLAUDE.md wins).
   - Status (HANDOFF item 8, 2026-12-16): kept the code (user decision 2026-12-16); the rule now matches it. CLAUDE.md rule 4 says `--in-place` only writes missing files unless `--force` is given, and that each overwrite needs a y/N answer in a terminal and keeps a `<name>.unrm-bak-<time>` copy first. `tests/cli/test_commands.py::test_no_overwrite_without_force_and_confirm` proves that, in place and with `--to`, nothing is overwritten without `--force`, with `--force` but no terminal (exit 3), or with `--force` and an n or empty answer. It goes red when the confirm is skipped, `--force` is ignored, or the terminal checks are removed.
 
-- [ ] RT-15 [severity: low] Case and NFC folding follows the host OS, not the filesystem the logs came from
+- [x] RT-15 [severity: low] Case and NFC folding follows the host OS, not the filesystem the logs came from
   - accepted (lead triage 2026-12-11); not re-tested as a defect.
+  - warned (quick 261216-ci8, no engine change): `unrm doctor` counts files logged under spellings that differ only by case/Unicode form, and the restore plan notes each merged file. The merge itself still follows the host OS (accepted limit, see the triage table).
   - Repro (case `unicode_coll`): Write `/proj/README` and then `/proj/readme`. Also `/proj/d` together with `/proj/D/x`.
   - Observed (darwin): one record `/proj/readme` that also contains README's history, and `d/inner` is restored under `D/`. That is right for a case-insensitive APFS volume, but wrong for logs of a case-sensitive volume or Linux paths.
   - Expected: fold only when realpath shows the two keys are the same file, or when the volume is known to be case-insensitive. Otherwise keep separate records and let `plan_restore` handle the collision with `.unrm-dupN` (that part works).
