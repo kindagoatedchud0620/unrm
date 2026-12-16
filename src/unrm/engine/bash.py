@@ -727,6 +727,8 @@ _GIT_CLEAN_LONG = (
     "--force",
     "--interactive",
     "--exclude",
+    "--pathspec-from-file",
+    "--pathspec-file-nul",
     "--no-quiet",
     "--no-dry-run",
     "--no-force",
@@ -738,12 +740,13 @@ def _git_clean(args: list[str]) -> list[str] | None:
     """git clean path operands, or None for a dry or interactive run (it removes nothing)."""
     paths: list[str] = []
     on: set[str] = set()  # "n" dry run, "i" interactive: the last flag for each one wins
+    unsure = False
     i = 0
     while i < len(args):
         a = args[i]
         i += 1
         if a == "--":
-            return None if on else paths + args[i:]
+            return None if on else [] if unsure else paths + args[i:]
         name, eq, _ = a.partition("=")
         # git takes any unique prefix of a long option (`--dry`, `--excl`); an unknown or
         # ambiguous word matches nothing, so it counts as a real clean (the safe side)
@@ -755,10 +758,10 @@ def _git_clean(args: list[str]) -> list[str] | None:
             on.add("n" if opt == "--dry-run" else "i")
         elif opt in ("--no-dry-run", "--no-interactive"):
             on.discard("n" if opt == "--no-dry-run" else "i")
-        elif a == "--pathspec-from-file" or (opt == "--exclude" and not eq):
+        elif opt in ("--exclude", "--pathspec-from-file") and not eq:
             i += 1  # the value is a pattern/file, not a target
         elif a.startswith("--"):
-            continue
+            unsure = unsure or not opt  # its value may be read as a target: taint it all
         elif a.startswith("-"):
             # `-e` takes a value: the rest of the cluster or the next word
             flags, e, val = a[1:].partition("e")
@@ -766,7 +769,7 @@ def _git_clean(args: list[str]) -> list[str] | None:
             i += 1 if e and not val else 0
         else:
             paths.append(a)
-    return None if on else paths
+    return None if on else [] if unsure else paths
 
 
 def _read_only(name: str, words: list[str]) -> bool:

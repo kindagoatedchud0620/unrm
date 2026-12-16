@@ -91,6 +91,9 @@ def test_mv_tracked_source_still_carries_state(tmp_path: Path) -> None:
         "git clean --no-dry -fd",
         "git clean -fd --excl build",
         "git clean -n -fd --no-dry-run",
+        "git clean -fd --pathspec-from list.txt",
+        "git clean -fd --pathspec list.txt",
+        "git clean -fd --bogus x sub",
     ],
 )
 def test_git_worktree_rewrites_untrack_repo_files(tmp_path: Path, cmd: str) -> None:
