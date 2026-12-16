@@ -285,6 +285,8 @@ def _diff_reason(want: bytes, got: bytes) -> str:
         min(len(want), len(got)),
     )
     line = want[:n].count(b"\n") + 1
+    if got == want.replace(b"\n", b"\r\n"):  # bug 6: Claude Code logs CRLF files with LF
+        return f"line endings only: CRLF on disk, logs keep LF ({len(want)} vs {len(got)} bytes)"
     return f"length {len(want)} vs {len(got)} on disk; first diff at byte {n} (line {line})"
 
 

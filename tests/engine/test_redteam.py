@@ -618,6 +618,37 @@ def test_lossy_edit_is_unknown(tmp_path: Path, multi: bool, original: bool) -> N
     assert rec.best is None
 
 
+@pytest.mark.parametrize("multi", [False, True])
+def test_edit_of_bom_file_is_unknown(tmp_path: Path, multi: bool) -> None:
+    # bug 6: Claude Code logs a UTF-16 file as decoded text with a leading U+FEFF; unrm would
+    # write it back as UTF-8, so the version can't be exact
+    t = Tree(tmp_path)
+    s = t.session()
+    t.files[canon(s.abs("u16.txt"))] = "\ufeffone\ntwo\n"
+    if multi:
+        s.multi_edit("u16.txt", [("two", "TWO")], original=True)
+    else:
+        s.edit("u16.txt", "two", "TWO", original=True)
+    rec = rec_of(scan(t), s.abs("u16.txt"))
+    assert rec.versions[-1].quality is api.Quality.UNKNOWN
+    assert rec.versions[-1].note == LOSSY_EDIT and rec.best is None
+
+
+def test_read_before_a_bom_edit_is_not_exact(tmp_path: Path) -> None:
+    # bug 6, seen in a real Claude Code run: Read shows a UTF-16 file without its BOM, so only
+    # the later edit's originalFile reveals the encoding; the earlier read can't be exact either
+    t = Tree(tmp_path)
+    s = t.session()
+    key = canon(s.abs("u16.txt"))
+    t.files[key] = "one\ntwo\n"
+    s.read("u16.txt")
+    t.files[key] = "\ufeffone\ntwo\n"
+    s.edit("u16.txt", "two", "TWO", original=True)
+    rec = rec_of(scan(t), s.abs("u16.txt"))
+    assert rec.best is None
+    assert all(v.quality is not api.Quality.EXACT for v in rec.versions)
+
+
 def test_normal_edit_after_lossy_check_stays_exact(tmp_path: Path) -> None:
     t = Tree(tmp_path)
     s = t.session()

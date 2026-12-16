@@ -83,6 +83,22 @@ def test_verify_sets_aside_files_changed_after_the_logs(tmp_path: Path) -> None:
     assert rep.skipped["changed after the logs"] == 1
 
 
+def test_verify_names_line_ending_only_mismatches(tmp_path: Path) -> None:
+    # bug 6: Claude Code logs CRLF files with LF; say so instead of a bare byte offset
+    t = build("write_update", tmp_path / "w")
+    idx = api.scan(t.claude)
+    rec = next(r for r in idx.files.values() if r.path.endswith("/proj/a.py"))
+    want = api.content(rec, rec.best)
+    assert want is not None and b"\n" in want
+    f = t.disk / "proj" / "a.py"
+    f.write_bytes(want.replace(b"\n", b"\r\n"))
+    ts = rec.versions[-1].ts.timestamp()
+    os.utime(f, (ts, ts))
+    rep = api.verify(api.scan(t.claude))
+    item = next(i for i in rep.items if i.path.endswith("/proj/a.py"))
+    assert not item.match and "line endings" in (item.reason or "")
+
+
 def test_doctor(tmp_path: Path) -> None:
     t = build("file_history", tmp_path / "fh")
     rep = api.doctor(t.claude)

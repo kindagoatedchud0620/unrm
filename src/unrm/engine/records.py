@@ -74,7 +74,10 @@ LOSSY_READ = "read showed replacement characters; file is probably not UTF-8"
 # files Claude Code rewrites on its own (settings, its JSON state), outside any tool call
 _REWRITTEN = re.compile(r"/\.claude/[^/]+\.json$")
 REWRITTEN = "Claude Code itself rewrites this file (e.g. settings changes); state unknown"
-LOSSY_EDIT = "edited text showed replacement characters; file is probably not UTF-8, state unknown"
+LOSSY_EDIT = (
+    "edited text showed replacement characters or a byte-order mark; file is probably not"
+    " UTF-8 (e.g. latin-1 or UTF-16), state unknown"
+)
 _CUT_MARKS = ("[truncated]", "... (truncated)")
 
 
@@ -461,6 +464,16 @@ class Scanner:
                     )
                 )
 
+        def lossy_edit(source: Source) -> None:
+            ev("unknown", p, source, note=LOSSY_EDIT)
+            if base and base.startswith("\ufeff"):
+                # bug 6: Read hides the BOM, so this transcript's earlier reads of the file
+                # were UTF-16 (or BOM) bytes shown as plain text: not exact either.
+                # shortcut: reads in other transcripts stay exact; upgrade if verify shows it.
+                for e in evs:
+                    if e.path == p and e.kind in ("full", "range") and e.source in _READS:
+                        e.kind, e.data, e.note = "unknown", None, LOSSY_EDIT
+
         if name in ("Write", "Edit", "MultiEdit"):
             p = self._path(_s(tur_d, "filePath") or _s(inp, "file_path") or _s(inp, "path"), cwd)
             if p is None:
@@ -492,7 +505,7 @@ class Scanner:
                     return
                 ra = tur_d.get("replaceAll", inp.get("replace_all")) is True
                 if _lossy(base, old):  # bug 5: the bytes behind U+FFFD are gone
-                    ev("unknown", p, Source.EDIT, note=LOSSY_EDIT)
+                    lossy_edit(Source.EDIT)
                     return
                 ev("edit", p, Source.EDIT, (base, [(old, new, ra)], hunks, um))
                 return
@@ -506,7 +519,7 @@ class Scanner:
                 ops.append((o, n, e.get("replace_all") is True))
             base = base or _s(tur_d, "originalFileContents")
             if _lossy(base, *(o for o, _, _ in ops)):
-                ev("unknown", p, Source.MULTI_EDIT, note=LOSSY_EDIT)
+                lossy_edit(Source.MULTI_EDIT)
                 return
             ev("edit", p, Source.MULTI_EDIT, (base, ops, hunks, um))
         elif name == "NotebookEdit":
@@ -667,7 +680,11 @@ class Scanner:
                     ev("unknown", p, Source.BASH_UNTRACKED, soft=True, note=note, **kw)
 
 
+_READS = (Source.READ, Source.READ_PARTIAL)
+
+
 def _lossy(*texts: str | None) -> bool:
-    """Text Claude Code showed with U+FFFD: the file was decoded lossily (not UTF-8). shortcut: a
-    real UTF-8 file that contains U+FFFD is downgraded too (the safe direction)."""
-    return any(t is not None and "\ufffd" in t for t in texts)
+    """Text Claude Code showed with U+FFFD (decoded lossily, not UTF-8) or starting with U+FEFF (a
+    byte-order mark: UTF-16 logs as decoded text, so the bytes can't be rebuilt). shortcut: a
+    real UTF-8 file with U+FFFD or a BOM is downgraded too (the safe direction)."""
+    return any(t is not None and ("\ufffd" in t or t.startswith("\ufeff")) for t in texts)

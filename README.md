@@ -135,6 +135,7 @@ A restore uses the newest exact version, or the newest partial one if there is n
 - **Partial is always labeled partial.** A partial rebuild is skipped unless you pass `--yes-partial`. Even then it is written as `<name>.unrm-partial` with a marker line for each unknown range, and never in place.
 - **Changes unrm can't replay.** When a file was changed by `sed -i`, a script, a formatter, `git pull` and the like, it is marked unknown. unrm restores only its last exact state, labeled `stale`, and never invents the missing change.
 - **MultiEdit and NotebookEdit** support is built from public schema knowledge and hasn't been checked on real logs. NotebookEdit is recorded but not replayed: the notebook becomes unknown after it.
+- **Line endings and non-UTF-8 text.** Claude Code logs files with Windows line endings (CRLF) as plain LF, and nothing in the log records the difference. unrm rebuilds them with LF, still labeled exact. `unrm verify` reports such a file as "line endings only". Files Claude saw as non-UTF-8 (latin-1, or UTF-16 with a byte-order mark) after an edit are marked unknown, not exact. A UTF-16 file that was only read, never edited, looks like plain text in the log and is rebuilt as UTF-8.
 - **UNC paths** (`\\host\share\…`) are skipped.
 - **Case and Unicode folding follow the host OS**, not the filesystem the logs came from. On macOS, `/proj/README` and `/proj/readme` are treated as one file.
 - **Windows**: CI runs the tests on Windows, but the Windows-specific write path has had less testing than macOS and Linux.
