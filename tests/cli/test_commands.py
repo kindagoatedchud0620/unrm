@@ -4,6 +4,7 @@ import json
 import re
 import sys
 from datetime import datetime, timezone
+from itertools import pairwise
 from pathlib import Path
 
 import pytest
@@ -749,3 +750,124 @@ def test_show_says_where_a_moved_file_went(env) -> None:
     assert js(run("show", "/proj/a.txt", "--json"))["moved_to"] == "/proj/b.txt"
     out = run("show", "/proj/c.txt").stdout
     assert "moved to /proj/\\x1b[31mred.txt" in out and "\x1b" not in out
+
+
+# --- fix-plan 21-23: JSON errors, --version, messages -------------------------
+
+
+def _gone_twice(eng) -> None:
+    eng.index.files["/other/src/gone.py"] = record("/other/src/gone.py", [ver("/x", b"x")])
+
+
+def _plan_exists(*a, **k):
+    raise FileExistsError("output folders already exist: unrm-restored/x[-2..-99]")
+
+
+_JSON_ERRORS = [
+    # (args, exit code, setup)
+    (["--json", "--claude-dir", "{nope}", "list"], 2, None),
+    (["--json", "--claude-dir", "{nope}"], 2, None),  # bare unrm, not a terminal: lists
+    (["--claude-dir", "{nope}", "verify", "--json"], 2, None),
+    (["list", "--json", "--since", "garbage"], 2, None),
+    (["--json", "show", "nothing-here"], 1, None),
+    (["show", "gone.py", "--json"], 1, _gone_twice),
+    (["show", "gone.py", "--at", "garbage", "--json"], 2, None),
+    (["restore", "/nope/x", "--json"], 1, None),
+    (["restore", "/nope/x", "/nope/y", "--json"], 1, None),
+    (["restore", "/proj/README.md", "--project", "/proj/src", "--json"], 1, None),
+    (["restore", "gone.py", "--dry-run", "--json"], 1, _gone_twice),
+    (["restore", "x", "--in-place", "--json"], 2, None),
+    (["restore", "x", "--in-place", "--project", "/p", "--to", "o", "--json"], 2, None),
+    (["restore", "/proj/src/gone.py", "--force", "--json"], 3, None),
+    (["restore", "/proj/src/gone.py", "--json"], 3, "exists"),
+    (["restore", "/", "--at", "99999999999d", "--json"], 2, None),
+    (["--json", "show"], 2, None),  # Click: missing argument, after the root callback
+    (["--json", "list", "--bogus"], 2, None),  # Click: unknown option
+]
+
+
+@pytest.mark.parametrize(("args", "code", "setup"), _JSON_ERRORS)
+def test_json_errors_on_stdout(env, monkeypatch, tmp_path, args, code, setup) -> None:
+    _, eng = env
+    if setup == "exists":
+        from unrm.cli import safety
+
+        monkeypatch.setattr(safety, "plan_restore", _plan_exists)
+    elif setup:
+        setup(eng)
+    r = run(*[a.format(nope=tmp_path / "nope") for a in args])
+    assert r.exit_code == code, r.output
+    d = js(r)
+    assert d["code"] == code and isinstance(d["error"], str) and d["error"]
+    assert set(d) <= {"error", "code", "details"}
+    assert r.stderr == ""
+
+
+def test_json_error_escapes_hostile_path(env) -> None:
+    esc, rlo = chr(0x1B), chr(0x202E)  # terminal escape, bidi override
+    arg = f"evil{esc}[2J{rlo}.py"
+    r = run("--json", "show", arg)
+    assert r.exit_code == 1 and esc not in r.stdout and rlo not in r.stdout
+    assert arg in js(r)["error"]  # escaped on the wire, exact after decoding
+
+
+def test_json_ambiguous_lists_candidates(env) -> None:
+    _, eng = env
+    _gone_twice(eng)
+    d = js(run("--json", "show", "gone.py"))
+    assert d["details"] == ["/other/src/gone.py", "/proj/src/gone.py"]
+
+
+def test_version(tmp_path) -> None:
+    import importlib.metadata
+
+    want = f"unrm {importlib.metadata.version('unrm')}"
+    r = run("--claude-dir", str(tmp_path / "nope"), "--version", "list")
+    assert r.exit_code == 0 and r.stdout.strip() == want
+    assert "--version" in _plain(run("--help").stdout)
+
+
+def test_error_hint_not_folded(env) -> None:
+    r = run("show", "a" * 120 + ".py")
+    assert r.exit_code == 1 and "a" * 120 in r.stderr  # FT#8: piped stderr is not folded at 80
+
+
+def test_restore_inside_claude_dir_says_nothing_written(env, monkeypatch) -> None:
+    work, _ = env
+    claude = work.parent / "claude"
+    monkeypatch.chdir(claude)
+    r = run("restore", "/proj/src/gone.py")
+    assert r.exit_code == 3
+    assert r.stdout.strip().splitlines()[-1] == (
+        "nothing written (output folder is inside the claude dir)"
+    )
+    assert not (claude / "unrm-restored").exists()
+
+
+def test_restore_exists_only_says_nothing_written(env, tmp_path) -> None:
+    _, eng = env
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "keep.txt").write_bytes(b"mine")
+    p = paths.canon((proj / "keep.txt").as_posix()) or ""  # engine key
+    eng.index.files[p] = record(p, [ver(p, b"theirs")], DiskStatus.CHANGED)
+    r = run("restore", p, "--in-place", "--project", str(proj))
+    assert r.exit_code == 1
+    assert r.stdout.strip().splitlines()[-1] == "nothing written (exists; --force to overwrite)"
+
+
+def _epilog_lines(out: str, epilog: str) -> list[str]:
+    return [line.strip() for line in out[out.index(epilog[:20]) :].splitlines()]
+
+
+@pytest.mark.parametrize("width", [60, 80, 120])
+@pytest.mark.parametrize("args", [["--help"], ["restore", "--help"]])
+def test_help_epilog_wraps_greedily(env, monkeypatch, width: int, args: list[str]) -> None:
+    """Typer's Rich help keeps hard newlines, so a paragraph must reflow on its own (FT#12)."""
+    monkeypatch.setenv("COLUMNS", str(width))
+    epilog = cli.RESTORE_EPILOG if args[0] == "restore" else cli.EPILOG
+    lines = _epilog_lines(_plain(run(*args).stdout), epilog)
+    for cur, nxt in pairwise(lines):
+        if cur and nxt:  # a break inside a paragraph only where the next word did not fit
+            assert len(cur) + 1 + len(nxt.split()[0]) > width - 2, (cur, nxt)
+    assert all("\n" not in p for p in cli.EPILOG.split("\n\n") + cli.RESTORE_EPILOG.split("\n\n"))

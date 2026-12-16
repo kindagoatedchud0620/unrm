@@ -291,9 +291,10 @@ No finding writes outside the output root or into the claude dir. The worst prob
   - `.python-version` is 3.14 (the local venv is 3.14), but the CI matrix stops at 3.13. `pyproject` declares only lower bounds (`textual>=0.80`, `typer>=0.12`, `rich>=13`, `orjson>=3.9`), and `uv sync --locked` always tests the newest locked versions, so the floors are untested. Workflows themselves look fine: SHA-pinned actions, `persist-credentials: false`, `contents: read`, no `${{ github.* }}` in `run:`, and trusted publishing isolated in its own job with `id-token: write`.
   - Expected: add 3.14 to the matrix, and add one job with `uv sync --resolution lowest-direct` (or raise the floors to what is tested).
 
-- [ ] RT-38 [severity: low] Misleading plan output
+- [x] RT-38 [severity: low] Misleading plan output
   - A file sitting where a directory is needed (`out/proj/sub` is a file) gives `skip: unsafe path` with **target = the root** and reason "path is not safe to write", not the blocking component. A run from inside the claude dir prints "wrote 0 file(s) to …/unrm-restored/<ts>", naming a folder that was never created.
   - Expected: report the real target and say "a file is in the way at …". Say "nothing written (output folder is inside the claude dir)".
+  - Status (fix-plan item 23, 2026-12-15): fixed. A regular file where a folder is needed now gives target = the would-be file and the reason "a file is in the way at <path>" (action and exit code unchanged; --in-place still says "not safe"). A restore that writes nothing prints "nothing written (<reason>)" when every item shares one reason, e.g. "nothing written (output folder is inside the claude dir)".
 
 ### Tried and held (round 4)
 

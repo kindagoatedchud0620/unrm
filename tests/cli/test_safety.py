@@ -697,3 +697,17 @@ def test_missing_to_under_symlinked_ancestor_still_works(tmp_path: Path) -> None
     )
     assert not apply_plan(plan, confirm=yes)[0].error
     assert (real / "n" / "o" / "x.txt").read_bytes() == b"hello\n"
+
+
+def test_file_in_the_way_reports_blocker(tmp_path: Path) -> None:
+    """RT-38: name the file that blocks a needed folder, and the real target."""
+    root = tmp_path / "out"
+    (root / "proj").mkdir(parents=True)
+    (root / "proj" / "sub").write_bytes(b"x")
+    plan = plan_restore([ver("/proj/sub/a.py")], claude_dir=tmp_path / "c", to=root)
+    (item,) = plan.items
+    assert item.action == Action.SKIP_UNSAFE
+    assert item.target == root / "proj" / "sub" / "a.py"
+    assert item.reason == f"a file is in the way at {root / 'proj' / 'sub'}"
+    apply_plan(plan, confirm=yes)
+    assert (root / "proj" / "sub").read_bytes() == b"x"

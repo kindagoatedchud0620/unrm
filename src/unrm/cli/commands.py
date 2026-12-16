@@ -4,6 +4,7 @@ tests can monkeypatch it); every write goes through unrm.cli.safety."""
 from __future__ import annotations
 
 import fnmatch
+import importlib.metadata
 import io
 import itertools
 import json
@@ -17,12 +18,13 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, NoReturn
 
 import typer
 from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
+from typer.core import TyperGroup
 
 from unrm.cli import safety
 from unrm.cli.text import (
@@ -47,28 +49,44 @@ OK, NOTHING, USAGE, REFUSED, PARTIAL_ONLY = 0, 1, 2, 3, 4
 EPILOG = """\
 Run bare `unrm` in a terminal to open the interactive browser (TUI).
 
-Times (T): ISO-8601 (2026-12-01T14:03:22, trailing Z = UTC), YYYY-MM-DD (local
+Times (T): ISO-8601 (2026-12-01T14:03:22, trailing Z = UTC), YYYY-MM-DD (local \
 midnight) or relative 30m / 3h / 2d / 1w. Naive times are local.
 
-Exit codes: 0 ok; 1 nothing matched or nothing written; 2 usage error;
-3 refused for safety (unsafe path, claude dir, --force without a terminal, write
+Exit codes: 0 ok; 1 nothing matched or nothing written; 2 usage error; \
+3 refused for safety (unsafe path, claude dir, --force without a terminal, write \
 error); 4 only partial rebuilds written.
 
-Claude Code deletes old sessions; default 30 days (cleanupPeriodDays in
-settings.json). Files only touched in deleted sessions can't be recovered.
+Claude Code deletes old sessions; default 30 days (cleanupPeriodDays in \
+settings.json). Files only touched in deleted sessions can't be recovered. \
 See `unrm doctor`."""
 
 RESTORE_EPILOG = """\
-Without --to, files go to a new ./unrm-restored/<time>/ folder that mirrors each
+Without --to, files go to a new ./unrm-restored/<time>/ folder that mirrors each \
 file's full original path (e.g. unrm-restored/<time>/home/me/proj/a.py).
 
---project filters the files to that folder; with --in-place it is also the only
-folder written to. --in-place creates missing files only. --force allows
-overwriting existing files (in place too): it asks y/N per file in a terminal and
-keeps a <name>.unrm-bak-<time> copy first. Partial rebuilds are skipped unless
+--project filters the files to that folder; with --in-place it is also the only \
+folder written to. --in-place creates missing files only. --force allows \
+overwriting existing files (in place too): it asks y/N per file in a terminal and \
+keeps a <name>.unrm-bak-<time> copy first. Partial rebuilds are skipped unless \
 --yes-partial; they are written as <name>.unrm-partial and never in place."""
 
+
+class _JsonErrors(TyperGroup):
+    """With JSON output on, usage errors raised after the root callback go to stdout as JSON."""
+
+    def invoke(self, ctx: Any) -> Any:
+        try:
+            return super().invoke(ctx)
+        except typer.TyperException as e:  # Click's UsageError / BadParameter derive from it
+            c = ctx.find_object(Ctx)
+            if c is None or not c.json:
+                raise
+            _emit_json(c, {"error": e.format_message(), "code": e.exit_code})
+            raise typer.Exit(e.exit_code) from None
+
+
 app = typer.Typer(
+    cls=_JsonErrors,
     add_completion=False,
     no_args_is_help=False,
     help="Get back files Claude Code wrote, edited or read, from its local logs.",
@@ -129,9 +147,10 @@ def _session(v: Version | None) -> str | None:
     return v.origin.session_id if v and v.origin else None
 
 
-def _get(ctx: typer.Context) -> Ctx:
+def _get(ctx: typer.Context, as_json: bool = False) -> Ctx:
     obj = ctx.find_object(Ctx)
     assert obj is not None
+    obj.json = obj.json or as_json  # the command's own --json also sends errors to stdout
     return obj
 
 
@@ -163,13 +182,25 @@ def _e(s: object) -> str:
     return escape(clean(str(s)))
 
 
+def _fail(c: Ctx, code: int, msg: str, details: list[str] | None = None) -> NoReturn:
+    """Fatal error: text on stderr, or with JSON output on, one JSON object on stdout."""
+    if c.json:
+        _emit_json(c, {"error": msg, "code": code, **({"details": details} if details else {})})
+    else:
+        c.err.print(f"unrm: {_e(msg)}")
+        for d in details or []:
+            c.err.print(f"  {_e(d)}")
+    raise typer.Exit(code)
+
+
 def _scan(c: Ctx, flt: Filter | None = None) -> Index:
     if not c.claude_dir.is_dir():
-        c.err.print(
-            f"unrm: claude dir not found: {_e(c.claude_dir)} "
-            "(set --claude-dir, UNRM_CLAUDE_DIR or CLAUDE_CONFIG_DIR)"
+        _fail(
+            c,
+            USAGE,
+            f"claude dir not found: {c.claude_dir} "
+            "(set --claude-dir, UNRM_CLAUDE_DIR or CLAUDE_CONFIG_DIR)",
         )
-        raise typer.Exit(USAGE)
     index = api.scan(c.claude_dir, flt)
     if c.verbose:
         s = index.stats
@@ -367,7 +398,7 @@ def _list(
     removed: bool,
     restorable: bool = False,
 ) -> None:
-    c = _get(ctx)
+    c = _get(ctx, as_json)
     # --project is matched here, not in the engine, so every _keys form of it counts
     flt = Filter(since=parse_time(since), before=parse_time(before))
     recs = _in_project(_select(_scan(c, flt), missing, glob), project)
@@ -431,7 +462,7 @@ def _lookup(index: Index, arg: str, project: Path | None = None) -> tuple[list[F
     return recs, len({roots[r.path] for r in recs}) > 1
 
 
-def _no_match(c: Ctx, arg: str) -> None:
+def _no_match(arg: str) -> str:
     # a list --glob that searches wider: relative globs and bare names match at any depth there
     p = posixpath.normpath(arg.replace(os.sep, "/"))
     name = p.rsplit("/", 1)[-1]
@@ -442,13 +473,12 @@ def _no_match(c: Ctx, arg: str) -> None:
     else:
         q = "*" + name
     hint = shlex.quote(q)
-    c.err.print(f"unrm: no file in the logs matches {_e(arg)}; try: unrm list --glob {_e(hint)}")
+    return f"no file in the logs matches {arg}; try: unrm list --glob {hint}"
 
 
-def _ambiguous(c: Ctx, arg: str, recs: list[FileRecord]) -> None:
-    c.err.print(f"unrm: {len(recs)} files match {_e(arg)}; be more specific:")
-    for r in sorted(recs, key=lambda r: r.path)[:20]:
-        c.err.print(f"  {_e(r.path)}")
+def _ambiguous(c: Ctx, arg: str, recs: list[FileRecord]) -> NoReturn:
+    paths = sorted(r.path for r in recs)[:20]
+    _fail(c, NOTHING, f"{len(recs)} files match {arg}; be more specific:", paths)
 
 
 def _find_one(c: Ctx, index: Index, path: str, project: Path | None = None) -> FileRecord:
@@ -457,10 +487,8 @@ def _find_one(c: Ctx, index: Index, path: str, project: Path | None = None) -> F
     if len(exact) == 1 or len(recs) == 1:
         return (exact or recs)[0]
     if not recs:
-        _no_match(c, path)
-    else:
-        _ambiguous(c, path, recs)
-    raise typer.Exit(NOTHING)
+        _fail(c, NOTHING, _no_match(path))
+    _ambiguous(c, path, recs)
 
 
 @app.command("show", epilog=EPILOG)
@@ -477,7 +505,7 @@ def show_cmd(
     as_json: JsonOpt = False,
 ) -> None:
     """Timeline of one file."""
-    c = _get(ctx)
+    c = _get(ctx, as_json)
     at_dt = parse_time(at)
     rec = _find_one(c, _scan(c), path, project)
     versions = [v for v in rec.versions if at_dt is None or (v.ts is not None and v.ts <= at_dt)]
@@ -592,7 +620,13 @@ def _print_plan(
     if not dry:
         n = sum(1 for i in items if i.action in safety.WRITES and not i.error)
         failed = sum(1 for i in items if i.error)
-        msg = f"wrote {n} file(s) to {_e(root)}; skipped {len(items) - n - failed}"
+        reasons = {i.reason for i in items}
+        if n:
+            msg = f"wrote {n} file(s) to {_e(root)}; skipped {len(items) - n - failed}"
+        elif len(reasons) == 1 and None not in reasons:  # one shared cause says more than counts
+            msg = f"nothing written ({_e(next(iter(reasons)))})"
+        else:
+            msg = f"nothing written; skipped {len(items) - failed}"
         c.out.print(msg + (f"; failed {failed}" if failed else ""))
 
 
@@ -608,14 +642,20 @@ def _restore_select(
     c: Ctx, index: Index, paths: list[str], project: Path | None
 ) -> list[FileRecord]:
     found: dict[str, FileRecord] = {}
+    unmatched: list[str] = []
     for p in paths:
         recs, ambiguous = _lookup(index, p, project)
         if ambiguous:
             _ambiguous(c, p, recs)
-            raise typer.Exit(NOTHING)
         if not recs and (project is None or not _lookup(index, p)[0]):
-            _no_match(c, p)
+            unmatched.append(_no_match(p))
         found.update((r.path, r) for r in recs)
+    if not found:
+        if project is not None:
+            unmatched.append(f"nothing matches under --project {project}")
+        _fail(c, NOTHING, unmatched[0], unmatched[1:])
+    for msg in unmatched:  # not fatal, and on stderr because stdout carries the plan
+        c.err.print(f"unrm: {_e(msg)}")
     return sorted(found.values(), key=lambda r: r.path)
 
 
@@ -667,20 +707,15 @@ def restore_cmd(
     as_json: JsonOpt = False,
 ) -> None:
     """Rebuild files into a fresh ./unrm-restored/<time>/ folder (or --to / --in-place)."""
-    c = _get(ctx)
+    c = _get(ctx, as_json)
     if in_place and project is None:
         raise typer.BadParameter("--in-place requires --project", param_hint="--project")
     if in_place and to is not None:
         raise typer.BadParameter("--in-place and --to can't be combined", param_hint="--to")
     if force and not dry_run and not _stdin_is_tty():
-        c.err.print("unrm: --force needs an interactive terminal to confirm each overwrite")
-        raise typer.Exit(REFUSED)
+        _fail(c, REFUSED, "--force needs an interactive terminal to confirm each overwrite")
     at_dt = parse_time(at)
     recs = _restore_select(c, _scan(c), paths, project)
-    if not recs:
-        if project is not None:
-            c.err.print(f"unrm: nothing matches under --project {_e(project)}")
-        raise typer.Exit(NOTHING)
     versions: list[Version] = []
     notes: dict[str, list[str]] = {}
     no_version: list[FileRecord] = []
@@ -709,8 +744,7 @@ def restore_cmd(
             force=force,
         )
     except FileExistsError as e:
-        c.err.print(f"unrm: {_e(e)}")
-        raise typer.Exit(REFUSED) from None
+        _fail(c, REFUSED, str(e))
     if at_dt is not None and no_version:
         plan.items += [_no_version_item(r, at_dt, plan.root) for r in no_version]
         plan.items.sort(key=lambda i: i.version.path)
@@ -769,7 +803,7 @@ def _make_confirm(c: Ctx) -> Any:
 @app.command("verify")
 def verify_cmd(ctx: typer.Context, as_json: JsonOpt = False) -> None:
     """Compare rebuilt bytes against files still on disk."""
-    c = _get(ctx)
+    c = _get(ctx, as_json)
     index = _scan(c)
     rep = api.verify(index)
     if c.json or as_json:
@@ -818,7 +852,7 @@ def _retention(days: int | None, is_default: bool) -> str:
 @app.command("doctor")
 def doctor_cmd(ctx: typer.Context, as_json: JsonOpt = False) -> None:
     """Where the logs are, how far back they go, and what may limit recovery."""
-    c = _get(ctx)
+    c = _get(ctx, as_json)
     dups = 0
     if (c.claude_dir / "projects").is_dir():
         from unrm.engine import core  # private path: reuse our scan instead of scanning twice
@@ -869,6 +903,12 @@ def doctor_cmd(ctx: typer.Context, as_json: JsonOpt = False) -> None:
         c.out.print(f"[yellow]warning:[/] {_e(w)}")
 
 
+def _version(value: bool) -> None:
+    if value:
+        typer.echo(f"unrm {importlib.metadata.version('unrm')}")
+        raise typer.Exit()
+
+
 @app.callback(invoke_without_command=True)
 def root(
     ctx: typer.Context,
@@ -893,6 +933,16 @@ def root(
         ),
     ] = 0,
     no_color: Annotated[bool, _flag("--no-color", "Plain output.")] = False,
+    version: Annotated[
+        bool,
+        typer.Option(
+            "--version",
+            callback=_version,
+            is_eager=True,
+            metavar="",
+            help="Show the version and exit.",
+        ),
+    ] = False,
 ) -> None:
     color = None if not no_color else False
     c = Ctx(
@@ -906,7 +956,13 @@ def root(
             force_terminal=color,
             width=None if sys.stdout.isatty() else 1000,
         ),
-        err=Console(stderr=True, emoji=False, no_color=no_color or None, force_terminal=color),
+        err=Console(
+            stderr=True,
+            emoji=False,
+            no_color=no_color or None,
+            force_terminal=color,
+            width=None if sys.stderr.isatty() else 1000,
+        ),
     )
     ctx.obj = c
     if ctx.invoked_subcommand is not None:

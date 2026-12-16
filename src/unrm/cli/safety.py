@@ -237,6 +237,29 @@ def _key(p: Path | str) -> str:
     return k.casefold() if _FOLD_CASE else k
 
 
+def _in_the_way(root: Path, original: str) -> tuple[Path, Path] | None:
+    """(would-be target, blocking file) if a regular file sits where a folder is needed."""
+    parts = _components(original)
+    if parts is None:
+        return None
+    names = [_escape(c) for c in parts]
+    cur = os.path.abspath(root)
+    for n in names[:-1]:
+        cur = os.path.join(cur, n)
+        try:
+            st = os.lstat(cur)
+        except OSError:  # includes a missing component
+            return None
+        if not stat.S_ISDIR(st.st_mode):
+            # symlinks and special files keep the generic message: refusing them is a rule
+            return (
+                (Path(os.path.join(os.path.abspath(root), *names)), Path(cur))
+                if stat.S_ISREG(st.st_mode)
+                else None
+            )
+    return None
+
+
 def _name_ok(p: Path) -> bool:
     return len(p.name.encode("utf-8")) <= MAX_NAME_BYTES
 
@@ -295,6 +318,10 @@ def plan_restore(
             continue
         t = _in_place_target(project or root, v.path) if in_place else safe_target(root, v.path)
         if t is None:
+            blocked = None if in_place else _in_the_way(root, v.path)
+            if blocked:  # RT-38: name the blocking file and the real target, not the root
+                skip(Action.SKIP_UNSAFE, f"a file is in the way at {blocked[1]}", blocked[0])
+                continue
             where = "outside --project or " if in_place else ""
             skip(Action.SKIP_UNSAFE, f"path is {where}not safe to write")
             continue
