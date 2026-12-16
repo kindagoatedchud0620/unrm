@@ -51,6 +51,8 @@ Item 9 follow-up (script-aware taint, user-approved): plain item 9 dropped real-
 
 ## Phase 4: finding files and output
 
+**Done 2026-12-15** (GSD batch 261215-vtu): items 15-16 in 4cf416e (also fixed --in-place refusing files under /tmp or a symlinked folder), 17 in ff9e263, 18-20 in fe0f230, 21-23 in f0ca095 (no help-width setting: it has no effect on Typer's Rich help, so the strings were fixed instead; root-level usage errors keep Typer's stderr box). 555 tests pass. Real logs: list match 977 = verify exact 416 + stale match 561; `missing --restorable` 254 of 625 rows. Docs now out of date (Phase 5): design.md §2.7 MATCH definition, README label table (add `match (stale)`), field-test FT#2, and the earlier 'match 405/410' notes here.
+
 | # | Problem | Fix | Test | Src |
 |---|---|---|---|---|
 | 15 | User path arguments aren't canonicalized the way log paths are. `/private/tmp` and symlinked folders break relative args and `--project .`. | Run `_keys()` and `--project` through `paths.canon`, and also try `realpath` and `$PWD`. | A fixture in a symlinked folder: `restore x`, `restore src` and `--project .` all match. | SE#7, FE, (launch.md `restore src/`) |

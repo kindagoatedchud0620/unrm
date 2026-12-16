@@ -1,6 +1,6 @@
 # State
 
-Current: Phase 3 done; Phase 4 (Finding files and output) next.
+Current: Phase 4 done; Phase 5 (Docs and claims) next.
 
 ### Blockers/Concerns
 
@@ -23,3 +23,7 @@ Current: Phase 3 done; Phase 4 (Finding files and output) next.
 | 261215-da2 | Bare git clean taints the cwd tree (fix-plan 11) | 2026-12-15 | 5f78a8a | .planning/quick/261215-da2-fix-plan-item-11-git-clean-bare-git-clean-fd-and-fdx-ffdx-xd |
 | 261215-jq7 | Memory no longer grows with edits x file size (fix-plan 12) | 2026-12-15 | 4243daa | .planning/quick/261215-jq7-fix-plan-item-12-memory-edits-x-file-size |
 | 261215-jq8 | q stops the TUI scan inside a big transcript (fix-plan 13) | 2026-12-15 | 6cde00b | .planning/quick/261215-jq8-fix-plan-item-13-tui-quit-hangs-during-scan |
+| 261215-vtv | Match user paths like log paths; --glob names, **/ and folder suffixes (fix-plan 15-16) | 2026-12-15 | 4cf416e | .planning/quick/261215-vtv-fix-plan-items-15-16-finding-files |
+| 261215-vtw | Disk equal to best is match, even when stale (fix-plan 17) | 2026-12-15 | ff9e263 | .planning/quick/261215-vtw-fix-plan-item-17-disk-equals-best-is-match |
+| 261215-vtx | Short commands, --restorable, show moved to (fix-plan 18-20) | 2026-12-15 | fe0f230 | .planning/quick/261215-vtx-fix-plan-items-18-20-list-missing-show-output |
+| 261215-vty | JSON errors on stdout, --version, clearer restore messages (fix-plan 21-23) | 2026-12-15 | f0ca095 | .planning/quick/261215-vty-fix-plan-items-21-23-json-errors-version-messages |
