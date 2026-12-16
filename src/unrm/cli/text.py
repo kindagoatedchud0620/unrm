@@ -8,7 +8,7 @@ import sys
 import unicodedata
 from datetime import datetime
 
-from unrm.engine.api import FileRecord, Version
+from unrm.engine.api import DiskStatus, FileRecord, Version
 
 # Anything outside printable ASCII is checked by category: Cc (C0/C1), Cf (bidi, zero-width,
 # BOM, tag chars), Cs (lone surrogates), Zl/Zp (line/paragraph separators) become escapes.
@@ -62,6 +62,12 @@ def best_label(rec: FileRecord) -> str | None:
         + (" (stale)" if rec.stale_by else "")
         + (" (!)" if rec.best.warnings else "")
     )
+
+
+def disk_label(rec: FileRecord) -> str:
+    """Status column text; "(stale)" marks a disk equal to a best that unknown changes followed."""
+    stale = rec.disk is DiskStatus.MATCH and rec.stale_by is not None
+    return rec.disk.value + (" (stale)" if stale else "")
 
 
 def warning_notes(v: Version) -> list[str]:

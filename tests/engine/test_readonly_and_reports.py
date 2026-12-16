@@ -119,6 +119,29 @@ def test_verify_stale_match(tmp_path: Path) -> None:
     assert rep.stale_match == 1 and rep.checked == 0 and rep.percent == 0.0
 
 
+@pytest.mark.parametrize(
+    ("name", "file", "data", "stale"),
+    [
+        ("bash_sed_i", "s.txt", b"foo\n", True),
+        ("stale_then_rewritten", "k.txt", b"keep\n", False),
+    ],
+)
+def test_disk_equal_to_best_is_match(
+    name: str, file: str, data: bytes, stale: bool, tmp_path: Path
+) -> None:
+    t = build(name, tmp_path / name)
+    path = next(p for p in api.scan(t.claude).files if Path(p).name == file)
+    Path(path).write_bytes(data)  # equals best, whatever happened after it
+    idx = api.scan(t.claude)
+    rec = idx.files[path]
+    assert rec.disk is api.DiskStatus.MATCH
+    assert (rec.stale_by is not None) is stale
+    rep = api.verify(idx)
+    assert rep.checked == 0 and rep.stale_match == 1
+    matches = sum(r.disk is api.DiskStatus.MATCH for r in idx.files.values())
+    assert matches == rep.exact + rep.stale_match
+
+
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no FIFOs here")
 def test_disk_status_never_opens_special_files(tmp_path: Path) -> None:
     t = build("write_update", tmp_path / "w")

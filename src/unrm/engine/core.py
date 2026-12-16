@@ -139,7 +139,7 @@ def _record(log: PathLog) -> FileRecord:
     rec = FileRecord(
         path=log.display,
         versions=versions,
-        disk=_disk(log.display, versions, best),
+        disk=_disk(log.display, best),
         best=best,
         last_touched=max(stamps) if stamps else None,
         sessions=sessions,
@@ -158,13 +158,14 @@ def _last_confirmed(versions: list[Version]) -> Version | None:
     return next((v for v in reversed(versions) if v.confirmed), None)
 
 
-def _disk(path: str, versions: list[Version], best: Version | None) -> DiskStatus:
+def _disk(path: str, best: Version | None) -> DiskStatus:
     if not _on_disk(path):
         return DiskStatus.MISSING
-    last = _last_confirmed(versions)
-    if best is None or last is not best or best.quality is not Quality.EXACT:
-        return DiskStatus.CHANGED
-    return DiskStatus.MATCH if _disk_equals(path, best.content) else DiskStatus.CHANGED
+    # later unknown/removed/partial events don't matter: the bytes on disk equal best
+    # (staleness is shown separately from stale_by)
+    if best is not None and best.quality is Quality.EXACT and _disk_equals(path, best.content):
+        return DiskStatus.MATCH
+    return DiskStatus.CHANGED
 
 
 def scan(claude_dir: Path, flt: Filter | None = None, progress: Progress | None = None) -> Index:
@@ -299,10 +300,9 @@ def verify(index: Index) -> VerifyReport:
             skipped["binary"] += 1
             continue
         if last is None or last.quality is not Quality.EXACT:
-            if last is not None and last.quality is Quality.UNKNOWN:
-                best = rec.best
-                if best is not None and best.quality is Quality.EXACT:
-                    stale_match += _disk_equals(path, _bytes_of(best))
+            stale_match += (
+                rec.disk is DiskStatus.MATCH
+            )  # same test as list: match == exact + stale_match
             skipped[f"newest is {last.quality.value if last else 'unconfirmed'}"] += 1
             continue
         want = _bytes_of(last)

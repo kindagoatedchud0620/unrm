@@ -147,6 +147,20 @@ async def test_help(fake) -> None:
         assert type(app.screen).__name__ == "Screen"
 
 
+async def test_stale_match_status_shown(fake, monkeypatch) -> None:
+    index = fakes.make_index()
+    rec = index.files["/proj/src/app.py"]  # MATCH
+    rec.stale_by = rec.versions[2]
+    monkeypatch.setattr(api, "scan", lambda claude_dir, flt=None, progress=None: index)
+    app = UnrmApp(Path("/fake"))
+    async with app.run_test() as pilot:
+        await started(app, pilot)
+        t = app.query_one("#files", DataTable)
+        rows = {str(r[4]): str(r[1]) for r in (t.get_row_at(i) for i in range(t.row_count))}
+        assert rows["/proj/src/app.py"] == "match (stale)"
+        assert rows["/proj/README.md"] == "changed"
+
+
 async def test_quit_cancels_scan(monkeypatch, tmp_path) -> None:
     """RT-36: q inside one big transcript stops the real engine scan within 1 s."""
     t = Tree(tmp_path)

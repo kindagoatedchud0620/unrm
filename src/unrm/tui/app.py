@@ -19,6 +19,7 @@ from unrm.cli.text import (
     best_label,
     clean,
     clean_text,
+    disk_label,
     display_root,
     local_ts,
     stale_note,
@@ -47,6 +48,7 @@ Search is a case-insensitive substring; a query with * or ? is a glob.
 Restores always go to a fresh ./unrm-restored/<timestamp>/ folder.
 Partial rebuilds are skipped unless you press p in the restore dialog.
 "exact (stale)" = later changes are unknown; the restore gives the older bytes.
+"match (stale)" = the file on disk still equals those older bytes.
 Times are local.
 """
 
@@ -270,7 +272,7 @@ class UnrmApp(App[None]):
             best = best_label(r) or "—"
             mark = "*" if r.path in self.marked else ""
             t.add_row(
-                mark, r.disk.value, best, _ts(r.last_touched), Text(clean(r.path)), key=r.path
+                mark, disk_label(r), best, _ts(r.last_touched), Text(clean(r.path)), key=r.path
             )
         total = len(self.index.files) if self.index else 0
         self.query_one("#status", Label).update(

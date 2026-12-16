@@ -29,6 +29,7 @@ from unrm.cli.text import (
     best_label,
     clean,
     clean_text,
+    disk_label,
     display_root,
     local_ts,
     stale_note,
@@ -309,7 +310,7 @@ def _print_files(c: Ctx, recs: list[FileRecord], removed: bool) -> None:
     for r in recs:
         row = [
             _e(r.path),
-            r.disk.value,
+            disk_label(r),
             _best_label(r) or "—",
             _short(r.last_touched),
             _e((r.sessions[-1] if r.sessions else "—")[:8]),
@@ -486,7 +487,7 @@ def show_cmd(
         data["timeline"] = rows
         _emit_json(c, data)
         return
-    c.out.print(f"[bold]{_e(rec.path)}[/]  {rec.disk.value}  best: {_best_label(rec) or '—'}")
+    c.out.print(f"[bold]{_e(rec.path)}[/]  {disk_label(rec)}  best: {_best_label(rec) or '—'}")
     if rec.removed_by:
         c.out.print(_e(_removed_text(rec) or ""))
     if rec.stale_by:

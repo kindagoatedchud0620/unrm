@@ -369,6 +369,30 @@ def test_stale_exact_marked_everywhere(env) -> None:
     assert not next(f for f in other if f["path"] == "/proj/README.md")["stale"]
 
 
+def test_disk_equal_to_best_json_says_match(fixture_tree) -> None:
+    t = fixture_tree("bash_sed_i")
+    args = ("--claude-dir", str(t.claude))
+    (f,) = js(run(*args, "list", "--json"))["files"]
+    assert f["disk"] == "changed"
+    Path(f["path"]).write_bytes(b"foo\n")
+    (f,) = js(run(*args, "list", "--json"))["files"]
+    assert f["disk"] == "match" and f["stale"] is True
+    assert f["stale_by"]["source"] == "Bash (untracked write)"
+    rep = js(run(*args, "verify", "--json"))
+    assert rep["stale_match"] == 1 and rep["exact"] == 0 and rep["checked"] == 0
+
+
+def test_stale_match_status_label(env) -> None:
+    _, eng = env
+    p = _stale(eng)
+    eng.index.files[p].disk = DiskStatus.MATCH
+    out = run("list").stdout
+    assert "match (stale)" in out
+    readme = next(line for line in out.splitlines() if "README.md" in line)
+    assert "match" in readme and "(stale)" not in readme
+    assert "match (stale)" in run("show", p).stdout
+
+
 def test_restore_unique_suffix_and_hint(env) -> None:
     r = run("restore", "src/gone.py", "--dry-run", "--json")
     assert r.exit_code == 0 and [i["path"] for i in js(r)["items"]] == ["/proj/src/gone.py"]

@@ -42,8 +42,12 @@ class Quality(str, Enum):
 
 
 class DiskStatus(str, Enum):
-    MATCH = "match"  # on disk and byte-equal to the newest known exact version
-    CHANGED = "changed"  # on disk, differs from the newest known version (or newest is unknown)
+    MATCH = (
+        "match"  # on disk, byte-equal to best (newest exact), even if unknown changes came later
+    )
+    CHANGED = (
+        "changed"  # on disk, not byte-equal to an exact best (differs, partial/no best, unreadable)
+    )
     MISSING = "missing"  # not on disk now
 
 
@@ -139,7 +143,7 @@ class VerifyReport:
     skipped: Counter[str]  # reason -> count (not exact-sourced, changed by Bash, binary...)
     items: list[VerifyItem]
     by_source: dict[str, tuple[int, int]] = field(default_factory=dict)  # src: (exact, checked)
-    stale_match: int = 0  # files whose newest state is UNKNOWN but still equal best on disk
+    stale_match: int = 0  # disk MATCH but newest state not exact; exact + stale_match == matches
 
     @property
     def percent(self) -> float:
