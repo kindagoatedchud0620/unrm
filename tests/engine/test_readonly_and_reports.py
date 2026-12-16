@@ -180,3 +180,18 @@ def test_doctor_reuses_index(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(core, "scan", lambda *a, **k: pytest.fail("scanned twice"))
     rep = core.doctor(t.claude, index=idx)
     assert rep.sessions == 1 and rep.file_history_missing_backups == 1
+
+
+def test_file_history_did_not_exist_only_is_not_listed(tmp_path: Path) -> None:
+    # bug 7 (FT#9): a path whose only record is file-history's "did not exist yet" names a file
+    # that was never there (e.g. realParentDir after a cd); listing it as missing is noise
+    from tests.fixturegen import Tree
+
+    t = Tree(tmp_path)
+    s = t.session()
+    s.write("real.txt", "x\n")
+    s.snapshot({"real.txt": "x\n", "ghost.txt": None})
+    t.finish()
+    idx = api.scan(t.claude)
+    assert not any(p.endswith("/ghost.txt") for p in idx.files)
+    assert any(p.endswith("/real.txt") for p in idx.files)

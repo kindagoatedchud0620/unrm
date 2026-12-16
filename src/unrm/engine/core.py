@@ -196,6 +196,8 @@ def scan(claude_dir: Path, flt: Filter | None = None, progress: Progress | None 
     for gk, log in logs.items():
         if pk is not None and gk != pk and not under(gk, pk):
             continue
+        if all(e.kind == "absent" for e in log.evs):  # FT#9: only "did not exist yet" rows
+            continue
         rec = _record(log)
         if flt.since is not None and (rec.last_touched is None or rec.last_touched < flt.since):
             continue

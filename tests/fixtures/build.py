@@ -300,7 +300,7 @@ def file_history(t: Tree) -> None:
     )
     s.delta("fh/d.txt", "delta d\n", mid)
     t.expect(s.abs("fh/a.txt"), "exact", content="backup a\n", disk="missing")
-    t.expect(s.abs("fh/new.txt"), None, disk="missing", last_quality="absent")
+    t.absent(s.abs("fh/new.txt"))  # only "did not exist yet": nothing to list (FT#9)
     t.absent(s.abs("fh/gone.txt"))  # missing blob: counted by doctor, no event
     t.expect(s.abs("fh/d.txt"), "exact", content="delta d\n", disk="missing")
 
