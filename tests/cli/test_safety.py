@@ -398,6 +398,32 @@ def test_failed_overwrite_leaves_no_tmp(
     assert list(proj.glob(".unrm-tmp-*")) == []
 
 
+@posix_only
+@pytest.mark.parametrize("err", [errno.EPERM, errno.ENOTSUP, errno.EXDEV])
+def test_overwrite_without_hardlinks_says_why(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, err: int
+) -> None:
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    f = proj / "f.sh"
+    f.write_bytes(b"old bytes")
+    plan = plan_restore(
+        [ver(str(f), b"new")], claude_dir=tmp_path / "c", in_place=True, project=proj, force=True
+    )
+    assert plan.items[0].action == Action.OVERWRITE
+
+    def no_link(*args: object, **kwargs: object) -> None:
+        raise OSError(err, os.strerror(err))
+
+    monkeypatch.setattr(os, "link", no_link)
+    res = apply_plan(plan, confirm=yes)
+    assert res[0].error
+    for word in ("no hard links", "exFAT", "--to"):
+        assert word in res[0].error
+    assert f.read_bytes() == b"old bytes"
+    assert sorted(p.name for p in proj.iterdir()) == ["f.sh"]
+
+
 @pytest.mark.parametrize("no_links", [False, True])
 def test_create_never_replaces_and_survives_no_hardlinks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, no_links: bool

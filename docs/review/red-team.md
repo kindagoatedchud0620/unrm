@@ -272,10 +272,11 @@ No finding writes outside the output root or into the claude dir. The worst prob
   - Expected: reconfigure stdout/stderr with `errors="backslashreplace"` (or force UTF-8 for `--json`) at startup, so output can never fail after a write.
   - Test idea: `test_restore_json_ascii_stdout`: run the CLI in a subprocess with `PYTHONIOENCODING=ascii` on a non-ASCII path. Assert valid JSON on stdout and exit 0.
 
-- [ ] RT-34 [severity: low] A failed overwrite leaves debris, and `--force` can never succeed on filesystems without hard links
+- [x] RT-34 [severity: low] A failed overwrite leaves debris, and `--force` can never succeed on filesystems without hard links
   - Repro: `--in-place --force` (pty, answer `a`) on a full 1 MB image: data is safe, but three 0-byte `.unrm-tmp-*` files and three `.unrm-bak-*` links are left behind (`_write_new` for the temp file raises before the `try` that unlinks it). On exFAT: `error: OSError: Operation not supported` from `os.link`, and the file is unchanged.
   - Expected: unlink the temp file on every failure path, and remove the just-made `.unrm-bak` link if the replace didn't happen. On EPERM/ENOTSUP from `link`, fall back to a copied backup (O_EXCL) or say plainly "this filesystem has no hard links; restore to a folder instead".
   - Test idea: monkeypatch `_write_all` to raise ENOSPC during an overwrite. Assert the directory listing is exactly what it was before (no `.unrm-tmp-*`, no new `.unrm-bak-*`).
+  - fixed on fix/bugs-8-22 (find it with `git log --grep RT-34`): EPERM, ENOTSUP or EXDEV from the backup link now give "can't keep a backup (...): this filesystem has no hard links (e.g. exFAT/FAT); restore with --to <folder on another disk> instead", tested by `test_overwrite_without_hardlinks_says_why`; the file and folder stay untouched. The leftover `.unrm-tmp-*` debris was already fixed by RT-27 (70ab5b4). Left as is: an overwrite that fails after the backup link was made still leaves its `.unrm-bak-*`, which is a second name for the untouched original, so no data is at risk. No copied-backup fallback was added.
 
 - [ ] RT-35 [severity: low] Two default restores started in the same second: the second fails everything instead of taking `-2`
   - Repro: two `unrm restore /proj --json` started in parallel from the same cwd (3 of 3 trials).

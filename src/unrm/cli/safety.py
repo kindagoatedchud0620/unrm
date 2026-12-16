@@ -556,7 +556,16 @@ def _overwrite(parent: int | str, name: str, data: bytes, ts: str) -> None:
     if not stat.S_ISREG(st.st_mode) or _is_link(st):
         raise OSError(f"refusing to overwrite non-regular file {name!r}")
     # fails if the backup name exists: no silent backup replacement
-    os.link(at(name), at(f"{name}.unrm-bak-{ts}"), src_dir_fd=dfd, dst_dir_fd=dfd)
+    try:
+        os.link(at(name), at(f"{name}.unrm-bak-{ts}"), src_dir_fd=dfd, dst_dir_fd=dfd)
+    except OSError as e:
+        # what link returns on exFAT/FAT (EPERM on Linux, ENOTSUP on macOS) or across mounts (EXDEV)
+        if e.errno not in (errno.EPERM, errno.ENOTSUP, errno.EXDEV):
+            raise
+        raise OSError(
+            f"can't keep a backup ({e.strerror}): this filesystem has no hard links "
+            "(e.g. exFAT/FAT); restore with --to <folder on another disk> instead"
+        ) from e
     tmp = _write_tmp(parent, data)
     try:
         os.chmod(at(tmp), stat.S_IMODE(st.st_mode), dir_fd=dfd)
