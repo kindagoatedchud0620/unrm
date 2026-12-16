@@ -776,6 +776,21 @@ def test_restore_usage_says_path(env) -> None:
     assert r.exit_code == 2 and js(r)["code"] == 2 and "restore needs a PATH" in js(r)["error"]
 
 
+def test_help_has_no_braces(env) -> None:
+    names = ["", *typer.main.get_command(app).commands]  # type: ignore[attr-defined]
+    for name in names:
+        r = run(*([name] if name else []), "--help")
+        assert r.exit_code == 0, name
+        assert "{" not in _plain(r.stdout), name
+    assert "[OPTIONS] PATH" in _plain(run("show", "--help").stdout)
+    assert "[OPTIONS] PATH..." in _plain(run("restore", "--help").stdout)
+    r = run("show")
+    assert r.exit_code == 2
+    assert "show needs a PATH" in _plain(r.output) and "unrm show src/app.py" in _plain(r.output)
+    r = run("--json", "show")
+    assert r.exit_code == 2 and js(r)["code"] == 2 and "show needs a PATH" in js(r)["error"]
+
+
 def test_restore_at_while_absent_notes_it(env) -> None:
     _, eng = env
     _at_index(eng)

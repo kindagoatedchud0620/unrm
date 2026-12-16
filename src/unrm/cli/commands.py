@@ -100,11 +100,11 @@ class _JsonErrors(TyperGroup):
             raise
 
 
-class _RestoreCommand(TyperCommand):
-    """Typer shows our optional paths as [PATH]...; the usage line should say PATH..."""
+class _PathCommand(TyperCommand):
+    """Typer braces required arguments, so PATH arguments are optional, checked in the command."""
 
     def collect_usage_pieces(self, ctx: Any) -> list[str]:
-        return [x.replace("[PATH]...", "PATH...") for x in super().collect_usage_pieces(ctx)]
+        return [x.replace("[PATH]", "PATH") for x in super().collect_usage_pieces(ctx)]
 
 
 app = typer.Typer(
@@ -565,10 +565,12 @@ def _find_one(c: Ctx, index: Index, path: str, project: Path | None = None) -> F
     _ambiguous(c, path, recs)
 
 
-@app.command("show", epilog=EPILOG)
+@app.command("show", cls=_PathCommand, epilog=EPILOG)
 def show_cmd(
     ctx: typer.Context,
-    path: Annotated[str, typer.Argument(help="File path (or unique suffix).")],
+    path: Annotated[
+        str | None, typer.Argument(metavar="PATH", help="File path (or unique suffix).")
+    ] = None,
     at: Annotated[
         str | None, typer.Option("--at", metavar="T", help="Only versions at/before T.")
     ] = None,
@@ -580,6 +582,10 @@ def show_cmd(
 ) -> None:
     """Timeline of one file."""
     c = _get(ctx, as_json)
+    if path is None:
+        _fail(
+            c, USAGE, "show needs a PATH (a file path or unique suffix), e.g. unrm show src/app.py"
+        )
     at_dt = parse_time(at)
     rec = _find_one(c, _scan(c), path, project)
     versions = [v for v in rec.versions if at_dt is None or (v.ts is not None and v.ts <= at_dt)]
@@ -759,7 +765,7 @@ def _no_version_item(r: FileRecord, at: datetime, root: Path) -> safety.PlannedW
     return safety.PlannedWrite(r.versions[0], root, safety.Action.SKIP_NO_CONTENT, False, reason)
 
 
-@app.command("restore", cls=_RestoreCommand, epilog=RESTORE_EPILOG + "\n\n" + EPILOG)
+@app.command("restore", cls=_PathCommand, epilog=RESTORE_EPILOG + "\n\n" + EPILOG)
 def restore_cmd(
     ctx: typer.Context,
     paths: Annotated[
