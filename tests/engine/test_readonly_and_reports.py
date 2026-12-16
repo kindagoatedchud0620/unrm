@@ -62,11 +62,25 @@ def test_verify_by_source_and_redacted_reasons(tmp_path: Path) -> None:
     rep = api.verify(idx)
     assert rep.checked == 1 and rep.exact == 1 and rep.percent == 100.0
     assert rep.by_source == {"Write": (1, 1)}
-    (t.disk / "proj" / "a.py").write_text(secret)
+    a = t.disk / "proj" / "a.py"
+    a.write_text(secret)
+    idx = api.scan(t.claude)
+    when = max(v.ts for r in idx.files.values() for v in r.versions if v.ts).timestamp()
+    os.utime(a, (when, when))  # changed while Claude was working here: a real miss
     rep = api.verify(api.scan(t.claude))
     assert rep.exact == 0 and rep.checked == 1
     reason = rep.items[0].reason or ""
     assert "byte 5" in reason and "line 1" in reason and "secret" not in reason
+
+
+def test_verify_sets_aside_files_changed_after_the_logs(tmp_path: Path) -> None:
+    # bug 7: a file edited days after any logged activity in its folder was changed outside
+    # Claude; it says nothing about unrm's accuracy, so verify counts it apart, not as a miss
+    t = build("write_update", tmp_path / "w")
+    (t.disk / "proj" / "a.py").write_text("edited by hand later\n")  # mtime: now, weeks later
+    rep = api.verify(api.scan(t.claude))
+    assert rep.checked == 0 and rep.exact == 0
+    assert rep.skipped["changed after the logs"] == 1
 
 
 def test_doctor(tmp_path: Path) -> None:

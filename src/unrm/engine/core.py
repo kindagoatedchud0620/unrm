@@ -291,6 +291,7 @@ def verify(index: Index) -> VerifyReport:
     skipped: Counter[str] = Counter()
     items: list[VerifyItem] = []
     per: dict[str, list[int]] = {}
+    activity = _activity(index)
     for path, rec in sorted(index.files.items()):
         if rec.disk is DiskStatus.MISSING:
             skipped["missing on disk"] += 1
@@ -310,8 +311,11 @@ def verify(index: Index) -> VerifyReport:
         if want is None or got is None:
             skipped["unreadable or too large"] += 1
             continue
-        checked += 1
         ok = want == got
+        if not ok and _changed_after_logs(path, activity):
+            skipped["changed after the logs"] += 1
+            continue
+        checked += 1
         exact += ok
         tally = per.setdefault(last.source.value, [0, 0])
         tally[0] += ok
@@ -319,6 +323,32 @@ def verify(index: Index) -> VerifyReport:
         items.append(VerifyItem(path, ok, None if ok else _diff_reason(want, got)))
     by_source = {k: (v[0], v[1]) for k, v in per.items()}
     return VerifyReport(checked, exact, skipped, items, by_source, stale_match)
+
+
+QUIET = 120  # seconds: logged activity this close to a change means Claude may have made it
+
+
+def _activity(index: Index) -> dict[str, list[float]]:
+    """Folder -> sorted times of every logged version of a file in it."""
+    out: dict[str, list[float]] = {}
+    for path, rec in index.files.items():
+        times = out.setdefault(path.rsplit("/", 1)[0], [])
+        times += [v.ts.timestamp() for v in rec.versions if v.ts]
+    for times in out.values():
+        times.sort()
+    return out
+
+
+def _changed_after_logs(path: str, activity: dict[str, list[float]]) -> bool:
+    """The file changed on disk after all logged activity in its folder: an edit outside Claude
+    (or in a session whose logs are gone), not a miss. A change while Claude was still working
+    in the folder may be a write unrm failed to see, so it stays a miss."""
+    try:
+        mtime = os.stat(path).st_mtime
+    except OSError:
+        return False
+    times = activity.get(path.rsplit("/", 1)[0], [])
+    return bool(times) and mtime > times[-1] + QUIET
 
 
 def doctor(claude_dir: Path, index: Index | None = None) -> DoctorReport:
