@@ -50,8 +50,24 @@ def tz_label() -> str:
     return f"times are local ({now.tzname()}, UTC{off[:3]}:{off[3:]})"
 
 
-def what(v: Version) -> str:
-    return f"`{v.command}`" if v.command else v.source.value
+CMD_WIDTH = 60  # FT#3: real removing commands have a median of 828 characters
+
+
+def cmd_view(cmd: str, full: bool = True) -> str:
+    """The command, or (not full) its first line cut to CMD_WIDTH visible characters with "…".
+    Cleans before cutting: escapes count toward the width, so a cut can only split printable
+    escape text, never bring back a raw control byte. Full mode returns raw text (callers clean)."""
+    if full:
+        return cmd
+    lines = cmd.strip().splitlines() or [""]
+    first = clean(lines[0])
+    if len(lines) == 1 and len(first) <= CMD_WIDTH:
+        return first
+    return first[: CMD_WIDTH - 1] + "…"
+
+
+def what(v: Version, full: bool = True) -> str:
+    return f"`{cmd_view(v.command, full)}`" if v.command else v.source.value
 
 
 def best_label(rec: FileRecord) -> str | None:
@@ -74,9 +90,9 @@ def warning_notes(v: Version) -> list[str]:
     return [f"warning: {w}" for w in v.warnings]
 
 
-def stale_note(rec: FileRecord) -> str | None:
+def stale_note(rec: FileRecord, full: bool = True) -> str | None:
     s = rec.stale_by
-    return f"older than last change ({what(s)} at {local_ts(s.ts)})" if s else None
+    return f"older than last change ({what(s, full)} at {local_ts(s.ts)})" if s else None
 
 
 def display_root(p: object) -> str:

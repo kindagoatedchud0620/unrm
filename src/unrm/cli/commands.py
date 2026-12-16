@@ -29,6 +29,7 @@ from unrm.cli.text import (
     best_label,
     clean,
     clean_text,
+    cmd_view,
     disk_label,
     display_root,
     local_ts,
@@ -256,13 +257,13 @@ def _in_project(files: list[FileRecord], project: Path | None) -> list[FileRecor
 _best_label = best_label
 
 
-def _removed_text(rec: FileRecord) -> str | None:
+def _removed_text(rec: FileRecord, full: bool, dest: bool = True) -> str | None:
     v = rec.removed_by
     if not v:
         return None
     sess = (_session(v) or "?")[:8]
-    dest = f" → {rec.moved_to}" if rec.moved_to else ""
-    return f"removed by {what(v)}{dest} in session {sess} at {_short(v.ts)}"
+    to = f" → {rec.moved_to}" if dest and rec.moved_to else ""
+    return f"removed by {what(v, full)}{to} in session {sess} at {_short(v.ts)}"
 
 
 def _file_json(rec: FileRecord) -> dict[str, Any]:
@@ -295,9 +296,19 @@ def _select(index: Index, missing: bool, glob: str | None) -> list[FileRecord]:
     return sorted(recs, key=lambda r: r.path)
 
 
-def _print_files(c: Ctx, recs: list[FileRecord], removed: bool) -> None:
+def _print_files(
+    c: Ctx, recs: list[FileRecord], removed: bool, not_rebuildable: int = 0, hidden: bool = False
+) -> None:
+    note = (
+        f"{not_rebuildable} not rebuildable "
+        + ("(hidden by --restorable)" if hidden else "(--restorable hides them)")
+        if not_rebuildable
+        else None
+    )
     if not recs:
         c.err.print("no files match")
+        if note:
+            c.err.print(note)
         return
     t = Table(box=None, header_style="bold")
     t.add_column("path", overflow="fold")
@@ -316,10 +327,12 @@ def _print_files(c: Ctx, recs: list[FileRecord], removed: bool) -> None:
             _e((r.sessions[-1] if r.sessions else "—")[:8]),
         ]
         if removed:
-            row.append(_e(_removed_text(r) or ""))
+            row.append(_e(_removed_text(r, c.verbose > 0) or ""))
         t.add_row(*row)
     c.out.print(t)
     c.err.print(f"{len(recs)} file(s); {tz_label()}")
+    if note:
+        c.err.print(note)
 
 
 JsonOpt = Annotated[bool, typer.Option("--json", metavar="", help="Machine-readable output.")]
@@ -332,6 +345,10 @@ BeforeOpt = Annotated[
 ]
 GlobOpt = Annotated[
     str | None, typer.Option("--glob", help="Name, path or glob; relative ones match at any depth.")
+]
+RestorableOpt = Annotated[
+    bool,
+    typer.Option("--restorable", metavar="", help="Hide files with nothing to rebuild (best —)."),
 ]
 
 
@@ -348,15 +365,19 @@ def _list(
     before: str | None,
     as_json: bool,
     removed: bool,
+    restorable: bool = False,
 ) -> None:
     c = _get(ctx)
     # --project is matched here, not in the engine, so every _keys form of it counts
     flt = Filter(since=parse_time(since), before=parse_time(before))
     recs = _in_project(_select(_scan(c, flt), missing, glob), project)
+    nb = sum(1 for r in recs if r.best is None)
+    if restorable:
+        recs = [r for r in recs if r.best is not None]
     if c.json or as_json:
         _emit_json(c, {"files": [_file_json(r) for r in recs]})
     else:
-        _print_files(c, recs, removed)
+        _print_files(c, recs, removed, nb, restorable)
     if not recs:
         raise typer.Exit(NOTHING)
 
@@ -372,10 +393,11 @@ def list_cmd(
     project: ProjectOpt = None,
     since: SinceOpt = None,
     before: BeforeOpt = None,
+    restorable: RestorableOpt = False,
     as_json: JsonOpt = False,
 ) -> None:
     """Every file found in the logs."""
-    _list(ctx, missing, glob, project, since, before, as_json, removed=False)
+    _list(ctx, missing, glob, project, since, before, as_json, removed=False, restorable=restorable)
 
 
 @app.command("missing", epilog=EPILOG)
@@ -385,10 +407,11 @@ def missing_cmd(
     project: ProjectOpt = None,
     since: SinceOpt = None,
     before: BeforeOpt = None,
+    restorable: RestorableOpt = False,
     as_json: JsonOpt = False,
 ) -> None:
     """Files no longer on disk, with what removed them when logged. Alias: deleted."""
-    _list(ctx, True, glob, project, since, before, as_json, removed=True)
+    _list(ctx, True, glob, project, since, before, as_json, removed=True, restorable=restorable)
 
 
 app.command("deleted", help="Alias for missing.", epilog=EPILOG)(missing_cmd)
@@ -488,10 +511,14 @@ def show_cmd(
         _emit_json(c, data)
         return
     c.out.print(f"[bold]{_e(rec.path)}[/]  {disk_label(rec)}  best: {_best_label(rec) or '—'}")
+    full = c.verbose > 0
     if rec.removed_by:
-        c.out.print(_e(_removed_text(rec) or ""))
+        c.out.print(_e(_removed_text(rec, full, dest=False) or ""))
+        if rec.moved_to:
+            c.out.print(f"moved to {_e(rec.moved_to)}")
     if rec.stale_by:
-        c.out.print(f"[yellow]stale:[/] best is {_e(stale_note(rec) or '')}; later bytes unknown")
+        stale = _e(stale_note(rec, full) or "")
+        c.out.print(f"[yellow]stale:[/] best is {stale}; later bytes unknown")
     for w in warning_notes(chosen) if chosen else []:
         c.out.print(f"[yellow]{_e(w)}[/] (version `unrm restore` would use)")
     c.out.print(tz_label(), style="dim")
@@ -499,7 +526,8 @@ def show_cmd(
     for col in ("time", "source", "quality", "session", "note"):
         t.add_column(col, overflow="fold")
     for v, row in zip(versions, rows, strict=True):
-        note = "; ".join(x for x in (v.note or v.command, *warning_notes(v)) if x)
+        cmd = v.command and cmd_view(v.command, full)
+        note = "; ".join(x for x in (v.note or cmd, *warning_notes(v)) if x)
         if not v.confirmed:
             note = ("unconfirmed; " + note).strip("; ")
         if v is rec.stale_by:
@@ -861,7 +889,7 @@ def root(
             count=True,
             metavar="",
             show_default=False,
-            help="Show skip/unknown counts (repeatable).",
+            help="Show full commands and skip/unknown counts (repeatable).",
         ),
     ] = 0,
     no_color: Annotated[bool, _flag("--no-color", "Plain output.")] = False,

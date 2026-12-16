@@ -648,3 +648,104 @@ def test_restore_at_while_absent_notes_it(env) -> None:
     assert "file did not exist at T; restoring last content before it" in item["reason"]
     r = run("restore", "/p1/a.txt", "--at", "2026-12-01T12:05:00Z", "--dry-run", "--json")
     assert not js(r)["items"][0]["reason"]
+
+
+# --- fix-plan 18-20: list / missing / show output (FT#3, FT#4, FT#6) ----------------------
+
+
+def test_cmd_view_cuts_after_cleaning() -> None:
+    from unrm.cli.text import cmd_view
+
+    long = "rm -rf " + "d" * 300
+    assert cmd_view(long) == long
+    assert cmd_view(long, full=False) == long[:59] + "…"
+    assert cmd_view("ls -la", full=False) == "ls -la"
+    assert cmd_view("x" * 60, full=False) == "x" * 60
+    assert cmd_view("python3 - <<'EOF'\nprint(1)\nEOF", full=False) == "python3 - <<'EOF'…"
+    assert cmd_view("\n  ls\r\nmore", full=False) == "ls…"
+    e = cmd_view("\x1b" * 20, full=False)  # cut after cleaning: 20 raw chars are 80 escaped
+    assert e == "\\x1b" * 14 + "\\x1" + "…" and len(e) == 60 and "\x1b" not in e
+
+
+def test_long_command_shortened_unless_verbose(env) -> None:
+    _, eng = env
+    q, s = api.Quality, api.Source
+    p, p2, p3 = "/proj/long.txt", "/proj/script.txt", "/proj/st.txt"
+    cmd = "\x1b[2Jrm -rf " + "d" * 300
+    vis = "\\x1b[2Jrm -rf " + "d" * 300
+    cmd2 = "python3 - <<'EOF'\n" + "import os\n" * 30 + "EOF"
+    cmd3 = "sed -i " + "s/a/b/;" * 50 + " st.txt"
+    for path, c in ((p, cmd), (p2, cmd2)):
+        rm = ver(path, None, quality=q.ABSENT, source=s.BASH_RM, minutes=1, command=c)
+        eng.index.files[path] = record(path, [ver(path, b"x\n"), rm])
+    sed = ver(p3, None, quality=q.UNKNOWN, source=s.BASH_UNTRACKED, minutes=1, command=cmd3)
+    eng.index.files[p3] = rec3 = record(p3, [ver(p3, b"x\n"), sed])
+    rec3.stale_by = sed
+    cut = vis[:59] + "…"
+    out = run("missing").stdout
+    assert "`" + cut + "`" in out and "`python3 - <<'EOF'…`" in out
+    assert "d" * 60 not in out and "import os" not in out
+    out = run("show", p).stdout
+    assert out.count(cut) == 2 and "d" * 60 not in out
+    out = run("show", p3).stdout
+    assert "stale:" in out and out.count(cmd3[:59] + "…") == 2 and cmd3 not in out
+    for args in (("missing",), ("show", p)):
+        out = run("-v", *args).stdout
+        assert vis in out and "\x1b" not in out
+    assert "\\x0aimport os" in run("-v", "missing").stdout
+    assert cmd3 in run("-v", "show", p3).stdout
+    by = {f["path"]: f for f in js(run("missing", "--json"))["files"]}
+    assert by[p]["removed_by"]["command"] == cmd and by[p2]["removed_by"]["command"] == cmd2
+    assert js(run("show", p, "--json"))["timeline"][-1]["command"] == cmd
+    assert js(run("show", p3, "--json"))["stale_by"]["command"] == cmd3
+    assert "Show full commands" in _plain(run("--help").stdout)
+
+
+def test_restorable_filter_and_count(env) -> None:
+    _, eng = env
+    assert "not rebuildable" not in run("missing").stderr
+    for p in ("/proj/pic.png", "/proj/copied.bin"):
+        eng.index.files[p] = record(
+            p, [ver(p, None, quality=api.Quality.UNKNOWN, source=api.Source.BASH_CP)]
+        )
+    files = js(run("missing", "--json"))["files"]
+    nb = sum(1 for f in files if not f["best"])
+    assert nb == 2
+    r = run("missing")
+    assert f"{len(files)} file(s); times are local" in r.stderr
+    assert f"\n{nb} not rebuildable (--restorable hides them)\n" in r.stderr
+    assert "/proj/pic.png" in r.stdout
+    r = run("missing", "--restorable")
+    assert r.exit_code == 0
+    assert "/proj/pic.png" not in r.stdout and "/proj/copied.bin" not in r.stdout
+    assert f"{len(files) - nb} file(s); times are local" in r.stderr
+    assert f"{nb} not rebuildable (hidden by --restorable)" in r.stderr
+    kept = js(run("missing", "--restorable", "--json"))["files"]
+    assert len(kept) == len(files) - nb and all(f["best"] for f in kept)
+    assert js(run("deleted", "--restorable", "--json")) == {"files": kept}
+    listed = js(run("list", "--json"))["files"]
+    nb_all = sum(1 for f in listed if not f["best"])
+    assert f"{nb_all} not rebuildable (" in run("list").stderr
+    lr = js(run("list", "--restorable", "--json"))["files"]
+    assert len(lr) == len(listed) - nb_all and all(f["best"] for f in lr)
+    for k in [k for k, r_ in eng.index.files.items() if r_.best is not None]:
+        del eng.index.files[k]
+    r = run("missing", "--restorable")
+    assert r.exit_code == 1
+    assert "no files match" in r.stderr and "2 not rebuildable (hidden by --restorable)" in r.stderr
+
+
+def test_show_says_where_a_moved_file_went(env) -> None:
+    _, eng = env
+    for path, dest in (("/proj/a.txt", "/proj/b.txt"), ("/proj/c.txt", "/proj/\x1b[31mred.txt")):
+        mv = ver(path, None, quality=api.Quality.ABSENT, source=api.Source.BASH_MV,
+                 minutes=1, command="mv x y")  # fmt: skip
+        rec = record(path, [ver(path, b"a"), mv])
+        rec.removed_by, rec.moved_to = mv, dest
+        eng.index.files[path] = rec
+    out = run("show", "/proj/a.txt").stdout
+    assert "moved to /proj/b.txt" in out and out.count("/proj/b.txt") == 1
+    assert "removed by `mv x y` in session" in out
+    assert js(run("show", "/proj/a.txt", "--json"))["moved_to"] == "/proj/b.txt"
+    out = run("show", "/proj/c.txt").stdout
+    assert "moved to /proj/\\x1b[31mred.txt" in out and "\x1b" not in out
