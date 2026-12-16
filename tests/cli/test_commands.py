@@ -561,6 +561,7 @@ def test_help_epilog_and_metavars(env) -> None:
     assert "<int>" not in out and "--json                <bool>" not in out
     out = _plain(run("restore", "--help").stdout)
     assert "mirrors" in out and ".unrm-bak" in out and "--project" in out
+    assert "a = yes to the rest" in " ".join(out.split())
 
 
 def test_moved_to_shown(env) -> None:

@@ -66,8 +66,8 @@ file's full original path (e.g. unrm-restored/<time>/home/me/proj/a.py).
 
 --project filters the files to that folder; with --in-place it is also the only \
 folder written to. --in-place creates missing files only. --force allows \
-overwriting existing files (in place too): it asks y/N per file in a terminal and \
-keeps a <name>.unrm-bak-<time> copy first. Partial rebuilds are skipped unless \
+overwriting existing files (in place too): it asks y/N per file in a terminal (a = yes to \
+the rest) and keeps a <name>.unrm-bak-<time> copy first. Partial rebuilds are skipped unless \
 --yes-partial; they are written as <name>.unrm-partial and never in place."""
 
 

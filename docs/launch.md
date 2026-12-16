@@ -8,7 +8,7 @@ Drafts only. Numbers measured 2026-12-11 (575 checked, 99.5% exact, 99.6% full-s
 
 **Text:**
 
-Claude Code's /rewind restores files that Claude changed with its edit tools. It can't undo a Bash `rm -rf`, `mv`, `sed -i` or `>` redirect. But Claude Code already keeps a lot under ~/.claude: full session transcripts with every Write, Edit and Read, plus file-history backups.
+Claude Code's [/rewind](https://code.claude.com/docs/en/checkpointing) works inside one session, on files Claude changed with its file editing tools; a file that only Bash commands changed (`rm -rf`, `mv`, `sed -i`, `>`) stays as it is. Claude Code also already keeps a lot under ~/.claude: full session transcripts with every Write, Edit and Read, plus file-history backups.
 
 unrm reads those logs (read-only, no network) and replays each file's history. That includes deletions and renames done through Bash, so you can see what's gone and get it back:
 
@@ -27,7 +27,7 @@ Install (not on PyPI yet): from a clone, `uv tool install .` or `pipx install .`
 
 ## X / Bluesky
 
-/rewind can't undo rm. unrm can, for any file Claude Code wrote, edited or read.
+Get back text files Claude Code wrote, edited or read in full, even after `rm`, for as long as its logs still exist.
 
 It rebuilds files from Claude Code's own local logs, read-only and with no network. On one dev's ~30 days of logs, 99.5% of checked files rebuilt byte-for-byte.
 
@@ -35,11 +35,11 @@ Not on PyPI yet. From a clone: uv tool install .
 
 ## Reddit r/ClaudeAI
 
-**Title:** I built unrm: get back files Claude Code deleted with `rm` (which /rewind can't undo)
+**Title:** I built unrm: get back files Claude Code deleted with `rm`, from its logs
 
 **Body:**
 
-If Claude Code has ever run `rm -rf` on something you needed, or clobbered a file with `sed -i` or `>`, /rewind won't help, because it only covers Claude's own edit tools.
+If Claude Code has ever run `rm -rf` on something you needed, or clobbered a file with `sed -i` or `>`, /rewind may not help: it only tracks files Claude edited with its own tools, and a file that only Bash changed stays as it is ([checkpointing docs](https://code.claude.com/docs/en/checkpointing)).
 
 Claude Code's local logs in ~/.claude usually still hold that content. unrm reads them (strictly read-only, no network, no telemetry) and rebuilds files:
 

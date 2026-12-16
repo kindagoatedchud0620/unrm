@@ -1,10 +1,10 @@
 # unrm
 
-/rewind can't undo rm. unrm can, for any file Claude Code wrote, edited or read.
+Get back text files Claude Code wrote, edited or read in full, even after `rm`, for as long as its logs still exist.
 
 ![demo](demo/demo.gif)
 
-unrm is a local CLI and TUI. It rebuilds files from Claude Code's own logs under `~/.claude`, including files that a Bash command later deleted or overwrote (`rm`, `mv`, `sed -i`, `>`). `/rewind` can't restore those. unrm only reads the logs and never sends anything over the network.
+unrm is a local CLI and TUI. It rebuilds files from Claude Code's own logs under `~/.claude`, including files that a Bash command later deleted or overwrote (`rm`, `mv`, `sed -i`, `>`). [`/rewind`](https://code.claude.com/docs/en/checkpointing) works inside one session, on files Claude changed with its file editing tools; its docs say a file that only Bash commands changed stays as it is. unrm also rebuilds files Claude only read, from any session still in the logs. It only reads the logs and never sends anything over the network.
 
 ## Install
 
@@ -32,7 +32,7 @@ $ unrm missing
 2 file(s); times are local (EST, UTC-05:00)
 ```
 
-Each missing file comes with the command that removed it, when that command was logged. `unrm list` shows every file found in the logs. `--glob`, `--project`, `--since` and `--before` narrow the list.
+Each missing file comes with the `rm` or `mv` that removed it, when that command was logged. `unrm list` shows every file found in the logs. `--glob`, `--project`, `--since` and `--before` narrow the list.
 
 **2. One file's history**
 
@@ -111,7 +111,7 @@ A restore uses the newest exact version, or the newest partial one if there is n
 **Bash commands it understands**
 
 - Replayed: `rm` (including `-r` on folders and globs), `mv` / `git mv` (renames are followed), `cp`, quoted heredocs (`cat > f <<'EOF'`), and `cd DIR &&` before any of these.
-- Marked unknown (the file changed, but unrm can't tell how): `sed -i`, `perl -pi`, `>` / `>>` / `tee`, `truncate`, `git checkout -- …`, `git restore`, `git clean`, `git reset --hard`, `git pull` / `merge` / `stash pop`, package managers, `find -delete`, `unlink`, and any other command that isn't a known read-only one (`cat`, `grep`, `ls`, `git diff`, `sed -n` and similar) and names a tracked file or folder.
+- Marked unknown (the file changed, but unrm can't tell how): `sed -i`, `perl -pi`, `>` / `>>` / `tee`, `truncate`, `git checkout -- …`, `git restore`, `git clean`, `git reset --hard`, `git pull` / `merge` / `stash pop`, package managers, `find -delete`, `unlink`, and any other command that isn't a known read-only one (`cat`, `grep`, `ls`, `git diff`, `sed -n` and similar) and names a tracked file or folder. `git clean` with paths marks those paths; without paths it marks every tracked file under the folder it ran in; a dry run (`-n`) or interactive run (`-i`) marks nothing.
 - Not parsed: subshells, `$(…)` and variable operands. Inline scripts are never run. If one mentions a tracked path, the file is marked unknown.
 
 ## Safety
@@ -120,20 +120,21 @@ A restore uses the newest exact version, or the newest partial one if there is n
 - **No network calls, no telemetry.**
 - **Default output is a new folder**, `./unrm-restored/<timestamp>/`, which must not already exist. Files are created with exclusive-create, so nothing in it is ever overwritten.
 - **`--dry-run`** prints the full plan and writes nothing, not even the folder.
-- **`--in-place`** creates missing files only. It requires `--project DIR` and writes only under that folder.
-- **Overwriting** an existing file (in a `--to` folder or in place) requires `--force` plus a y/N answer for each file in a terminal. Without a terminal, `--force` is refused. Before replacing a file, unrm keeps a `<name>.unrm-bak-<time>` copy.
+- **`--in-place`** creates missing files only, unless you add `--force` (next item). It requires `--project DIR` and writes only under that folder.
+- **Overwriting** an existing file (in a `--to` folder or in place) requires `--force` and an answer in a terminal for each file: `y` replaces it, `n` or Enter keeps it, `a` replaces it and every file after it. Without a terminal, `--force` is refused (a `--dry-run` still runs). Before replacing a file, unrm keeps a `<name>.unrm-bak-<time>` copy.
 - **Paths in transcripts are untrusted.** `..` components, symlinks inside the output folder and over-long names are refused. Windows-reserved names and control characters are escaped. Every target is checked to stay inside the output root.
 
 ## Honest limits
 
 - **Only files Claude Code touched.** A file Claude never wrote, edited or read in full isn't in the logs.
-- **Only while the logs exist.** Claude Code deletes sessions older than `cleanupPeriodDays` (default 30, per Claude Code's settings docs). To keep more, set it higher in `~/.claude/settings.json`:
+- **Only while the logs exist.** Claude Code deletes sessions older than [`cleanupPeriodDays`](https://code.claude.com/docs/en/settings-reference) (default 30 days). To keep more, set it higher in `~/.claude/settings.json`:
   ```json
   { "cleanupPeriodDays": 3650 }
   ```
   unrm honors `CLAUDE_CONFIG_DIR` if your Claude data lives elsewhere. `unrm doctor` shows how far back your logs go.
 - **Partial is always labeled partial.** A partial rebuild is skipped unless you pass `--yes-partial`. Even then it is written as `<name>.unrm-partial` with a marker line for each unknown range, and never in place.
 - **Changes unrm can't replay.** When a file was changed by `sed -i`, a script, a formatter, `git pull` and the like, it is marked unknown. unrm restores only its last exact state, labeled `stale`, and never invents the missing change.
+- **Scripts run from a file** (`python fix.py`, `bash fmt.sh`, `node gen.js`, `./x.sh`) can change files without naming them. When unrm has the script's exact text from the logs, it marks unknown only the files and folders that text names. When it doesn't, or the text may build paths at run time (path joins, folder walks, arguments, environment variables), it marks every tracked file under the folder the script ran in. Run from your home folder, that is only the files directly in it, plus the top-level folder that holds the script (all of `~/proj` for `python proj/tools/fix.py`). unrm reads only the script's own text, so a file changed by code the script imports can keep its exact label.
 - **MultiEdit and NotebookEdit** support is built from public schema knowledge and hasn't been checked on real logs. NotebookEdit is recorded but not replayed: the notebook becomes unknown after it.
 - **Line endings and non-UTF-8 text.** Claude Code logs files with Windows line endings (CRLF) as plain LF, and nothing in the log records the difference. unrm rebuilds them with LF, still labeled exact. `unrm verify` reports such a file as "line endings only". Files Claude saw as non-UTF-8 (latin-1, or UTF-16 with a byte-order mark) after an edit are marked unknown, not exact. A UTF-16 file that was only read, never edited, looks like plain text in the log and is rebuilt as UTF-8.
 - **UNC paths** (`\\host\share\…`) are skipped.
