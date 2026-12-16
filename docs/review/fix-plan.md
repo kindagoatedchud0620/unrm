@@ -108,3 +108,4 @@ Item 9 follow-up (script-aware taint, user-approved): plain item 9 dropped real-
 - An Edit/MultiEdit whose logged `originalFile` or `old_string` already contains U+FFFD can still come out exact (from the item-10 plan).
 - `env -C dir cmd` is not followed (RT-28 related).
 - Item 11 (window B): usage errors honour --json anywhere on the command line (before `--`), including unknown commands (`unrm --json nosuch`) and option errors raised before a command runs. No Typer internals were needed.
+- Item 13: a real path the user types now also finds files logged through a symlinked folder (realpath fallback in `commands._lookup`, before the suffix fallback). Not covered: a symlinked file whose name differs from its target, and a last component typed in a different case.

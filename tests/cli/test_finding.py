@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -90,13 +91,48 @@ def test_symlinked_cwd_absolute_show_and_in_place(linked) -> None:
 
 @posix_only
 def test_stale_pwd_never_widens(linked, monkeypatch: pytest.MonkeyPatch) -> None:
-    t, _ = linked
+    t, key = linked
     monkeypatch.setenv("PWD", str(t.disk / "other"))  # not the cwd: ignored
-    r = run("restore", "x", "--dry-run")
-    assert r.exit_code == 1 and "2 files match" in r.stderr
+    r = run("restore", "x", "--dry-run", "--json")  # never other/x; the real cwd names link/x
+    assert r.exit_code == 0 and paths_of(r) == [f"{key}/x"]
     r = run("restore", "x", "--in-place", "--project", ".", "--dry-run")
     assert r.exit_code == 1 and "--project" in r.stderr
     assert run("list", "--project", ".", "--json").exit_code == 1
+
+
+# --- 13: a real path finds keys logged through a symlinked folder ---
+
+
+@posix_only
+@pytest.mark.parametrize(
+    ("name", "want"),
+    [("real/x", ["x"]), ("real/src", ["src/a.py", "src/b.py"])],  # x is deleted on disk
+)
+def test_real_path_matches_symlinked_key(linked, name: str, want: list[str]) -> None:
+    t, key = linked
+    r = run("restore", str(t.disk / name), "--dry-run", "--json")
+    assert r.exit_code == 0, r.output
+    assert paths_of(r) == [f"{key}/{w}" for w in want]
+
+
+@posix_only
+def test_real_path_show_and_from_physical_cwd(linked, monkeypatch: pytest.MonkeyPatch) -> None:
+    t, key = linked
+    r = run("show", str(t.disk / "real" / "x"), "--json")
+    assert r.exit_code == 0, r.output
+    assert json.loads(r.stdout)["path"] == f"{key}/x"
+    monkeypatch.chdir(t.disk / "real")
+    monkeypatch.setenv("PWD", str(t.disk / "real"))
+    r = run("restore", "x", "--dry-run", "--json")  # not "2 files match x"
+    assert r.exit_code == 0, r.output
+    assert paths_of(r) == [f"{key}/x"]
+
+
+@posix_only
+def test_real_path_without_log_key(linked) -> None:
+    t, _ = linked
+    r = run("show", str(t.disk / "real" / "nope"))
+    assert r.exit_code == 1 and "no file in the logs matches" in r.stderr
 
 
 # --- 16: --glob and suffix rules (fake engine, unrelated cwd) ----------------
@@ -209,6 +245,25 @@ def test_hint_finds_files(fake) -> None:
 def test_project_case_follows_engine(fake) -> None:
     r = run("list", "--project", "/W/PROJ/src", "--json")
     assert r.exit_code == (0 if paths.FOLD else 1)
+
+
+@posix_only
+def test_real_path_resolves_only_candidates(fake, monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[str] = []
+    real = os.path.realpath
+
+    def spy(p, *a, **k):
+        seen.append(os.fspath(p))
+        return real(p, *a, **k)
+
+    monkeypatch.setattr(os.path, "realpath", spy)
+    r = run("restore", "/nowhere/a.py", "--dry-run")
+    assert r.exit_code == 1
+    assert {p for p in seen if p.startswith("/w/")} == {"/w/proj/src/a.py"}
+    seen.clear()
+    r = run("restore", "/w/proj/src", "--dry-run", "--json")  # a direct match resolves no key
+    assert r.exit_code == 0, r.output
+    assert not [p for p in seen if p.startswith("/w/proj/src/")]
 
 
 # --- RT-15: log keys that differ only by case ---

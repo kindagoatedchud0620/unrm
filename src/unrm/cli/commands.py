@@ -295,6 +295,32 @@ def _suffix_root(path: str, arg: str) -> str | None:
     return path[: i + len(s)] if i >= 0 else (path if path.endswith(s) else None)
 
 
+def _real_matches(files: list[FileRecord], arg: str) -> list[FileRecord]:
+    """Records whose key, cut at the shallowest component named like the arg's last one, has the
+    arg's realpath: files logged through a symlinked folder, found by their real path."""
+    try:
+        want = group_key(os.path.realpath(arg))
+    except (OSError, ValueError):
+        return []
+    name = posixpath.normpath(arg.replace(os.sep, "/")).rsplit("/", 1)[-1]
+    seen: dict[str, bool] = {}
+    out = []
+    # shortcut: only keys with a component named like the arg's last one (same case) are
+    # resolved; widen if a renamed symlinked file or a differently cased path must match
+    for r in files:
+        root = _suffix_root(r.path, name)
+        if root is None or not os.path.isabs(root):
+            continue
+        if root not in seen:
+            try:  # non-strict: a deleted file in a symlinked folder that still exists resolves
+                seen[root] = group_key(os.path.realpath(root)) == want
+            except (OSError, ValueError):
+                seen[root] = False
+        if seen[root]:
+            out.append(r)
+    return out
+
+
 def _glob_matcher(pattern: str) -> Callable[[str], bool]:
     """--glob: absolute or ./-relative patterns as _matcher; others match at any depth (a name
     with no wildcard is a file or folder of that name; no "/" means the basename)."""
@@ -479,13 +505,17 @@ app.command("deleted", help="Alias for missing.", epilog=EPILOG)(missing_cmd)
 
 
 def _lookup(index: Index, arg: str, project: Path | None = None) -> tuple[list[FileRecord], bool]:
-    """(records, ambiguous): direct matches, else (non-glob only) files whose path ends with arg
-    or that sit in a folder that does; ambiguous if those are 2+ different files or folders.
+    """(records, ambiguous): direct matches, else (non-glob only) files whose key has arg's
+    realpath (logged through a symlinked folder), else files whose path ends with arg or that
+    sit in a folder that does; ambiguous if those are 2+ different files or folders.
     --project filters first, so a suffix unique under it isn't called ambiguous."""
     files = _in_project(list(index.files.values()), project)
     m = _matcher(arg)
     recs = [r for r in files if m(r.path)]
     if recs or _has_glob(arg):
+        return recs, False
+    recs = _real_matches(files, arg)
+    if recs:
         return recs, False
     roots = {r.path: _suffix_root(r.path, arg) for r in files}
     recs = [r for r in files if roots[r.path]]
