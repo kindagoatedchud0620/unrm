@@ -72,17 +72,32 @@ keeps a <name>.unrm-bak-<time> copy first. Partial rebuilds are skipped unless \
 
 
 class _JsonErrors(TyperGroup):
-    """With JSON output on, usage errors raised after the root callback go to stdout as JSON."""
+    """With --json anywhere on the command line (before `--`), usage errors go to stdout as JSON.
+
+    This includes unknown commands and errors raised before any command runs."""
+
+    def make_context(
+        self, info_name: str | None, args: list[str], parent: Any = None, **extra: Any
+    ) -> Any:
+        # shortcut: a --json token used as an option value (e.g. --glob --json) also counts,
+        # parse argv properly if that ever matters
+        want = "--json" in (args[: args.index("--")] if "--" in args else args)
+        try:
+            ctx = super().make_context(info_name, args, parent, **extra)
+        except typer.TyperException as e:
+            if want:
+                _usage_json(e)
+            raise
+        ctx.meta["unrm.json"] = want
+        return ctx
 
     def invoke(self, ctx: Any) -> Any:
         try:
             return super().invoke(ctx)
         except typer.TyperException as e:  # Click's UsageError / BadParameter derive from it
-            c = ctx.find_object(Ctx)
-            if c is None or not c.json:
-                raise
-            _emit_json(c, {"error": e.format_message(), "code": e.exit_code})
-            raise typer.Exit(e.exit_code) from None
+            if ctx.meta.get("unrm.json"):
+                _usage_json(e)
+            raise
 
 
 app = typer.Typer(
@@ -167,19 +182,26 @@ def _json_esc(m: re.Match[str]) -> str:
     return "".join(f"\\u{b[i]:02x}{b[i + 1]:02x}" for i in range(0, len(b), 2))
 
 
-def _emit_json(c: Ctx, data: Any) -> None:
+def _emit_json(c: Ctx | None, data: Any) -> None:
+    out = c.out.file if c else sys.stdout
     text = _JSON_UNSAFE.sub(_json_esc, json.dumps(data, indent=2, ensure_ascii=False))
     try:
-        text.encode(getattr(c.out.file, "encoding", None) or "utf-8")
+        text.encode(getattr(out, "encoding", None) or "utf-8")
     except UnicodeEncodeError:
         # backslashreplace output (\U0001f98a, \xe9) is not valid JSON; json's own \u escapes are.
         text = _JSON_UNSAFE.sub(_json_esc, json.dumps(data, indent=2))
-    c.out.file.write(text + "\n")
+    out.write(text + "\n")
 
 
 def _e(s: object) -> str:
     """Untrusted string -> safe Rich markup."""
     return escape(clean(str(s)))
+
+
+def _usage_json(e: typer.TyperException) -> NoReturn:
+    """Usage error as one JSON object on stdout (via _emit_json, which escapes hostile chars)."""
+    _emit_json(None, {"error": e.format_message(), "code": e.exit_code})
+    raise typer.Exit(e.exit_code) from None
 
 
 def _fail(c: Ctx, code: int, msg: str, details: list[str] | None = None) -> NoReturn:

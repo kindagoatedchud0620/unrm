@@ -818,6 +818,10 @@ _JSON_ERRORS = [
     (["restore", "/", "--at", "99999999999d", "--json"], 2, None),
     (["--json", "show"], 2, None),  # Click: missing argument, after the root callback
     (["--json", "list", "--bogus"], 2, None),  # Click: unknown option
+    (["--json", "nosuch"], 2, None),  # unknown command, before the root callback
+    (["nosuch", "--json"], 2, None),  # --json behind an unknown command
+    (["--json", "--bogus"], 2, None),  # root option error, raised in make_context
+    (["list", "--json", "--bogus"], 2, None),  # the command's own --json, error before it parses
 ]
 
 

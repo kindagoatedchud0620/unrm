@@ -107,3 +107,4 @@ Item 9 follow-up (script-aware taint, user-approved): plain item 9 dropped real-
 - After a `cd` unrm can't follow (`cd $X`, `cd -`), a later relative overwrite of a tracked file keeps its exact label (T-261215-d9y-05). Needs a match-at-any-depth taint in replay.py.
 - An Edit/MultiEdit whose logged `originalFile` or `old_string` already contains U+FFFD can still come out exact (from the item-10 plan).
 - `env -C dir cmd` is not followed (RT-28 related).
+- Item 11 (window B): usage errors honour --json anywhere on the command line (before `--`), including unknown commands (`unrm --json nosuch`) and option errors raised before a command runs. No Typer internals were needed.
