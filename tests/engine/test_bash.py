@@ -139,6 +139,29 @@ def test_git_clean_flags() -> None:
     assert parse("git clean -fd", None).unparsed == 1
 
 
+def test_git_clean_abbreviations() -> None:
+    # git takes any unique prefix of a long option: these remove nothing
+    for cmd in (
+        "git clean --dry -fdx",
+        "git clean --dry-r -fd",
+        "git clean --dr src",
+        "git clean --d -fd",
+        "git clean --inter -fd",
+        "git clean --i src",
+    ):
+        assert ops(cmd) == [], cmd
+    # negations, other options and non-prefixes still clean
+    for cmd in (
+        "git clean --no-dry -fd",
+        "git clean --no-inter -fd",
+        "git clean --f -d",
+        "git clean -fd --q",
+        "git clean --n -fd",
+        "git clean -fd --dry-run-x",
+    ):
+        assert ops(cmd) == [("tree", "/w/p", "clean")], cmd
+
+
 def test_package_managers_touch_manifests() -> None:
     got = {o[1] for o in ops("npm install left-pad") if o[0] == "untracked"}
     assert {"/w/p/package.json", "/w/p/package-lock.json", "/w/p/yarn.lock"} <= got

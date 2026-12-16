@@ -88,6 +88,7 @@ def test_mv_tracked_source_still_carries_state(tmp_path: Path) -> None:
         "git clean -xdf",
         "git -C sub clean -fd",
         "git clean -fd sub",
+        "git clean --no-dry -fd",
     ],
 )
 def test_git_worktree_rewrites_untrack_repo_files(tmp_path: Path, cmd: str) -> None:
@@ -124,6 +125,8 @@ def test_dir_operand_taints_children(tmp_path: Path, cmd: str) -> None:
         "git clean -n src",
         "git clean --dry-run -fdx",
         "git clean -i",
+        "git clean --dry -fdx",
+        "git clean --inter -fd",
     ],
 )
 def test_cd_and_read_only_dir_operands_do_not_taint(tmp_path: Path, cmd: str) -> None:

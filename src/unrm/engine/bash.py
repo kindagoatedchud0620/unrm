@@ -730,7 +730,8 @@ def _git_clean(args: list[str]) -> list[str] | None:
         i += 1
         if a == "--":
             return paths + args[i:]
-        if a in ("--dry-run", "--interactive"):
+        # git takes any unique prefix (`--dry`, `--inter`); `--no-dry` is a real run
+        if a.startswith("--") and any(o.startswith(a) for o in ("--dry-run", "--interactive")):
             return None
         if a in ("--exclude", "--pathspec-from-file"):
             i += 1  # the value is a pattern/file, not a target
