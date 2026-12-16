@@ -4,6 +4,23 @@ Run: `unrm verify --json` against the default `~/.claude` (read-only), 2026-12-1
 This report has no file content, real paths or real command text. Command shapes appear as verbs only (`mv $VAR <file>`).
 Scripts: `/tmp/unrm-verify/scripts/` (kept; they print only lengths, timestamps, op kinds, verbs and booleans). All other scratch files were deleted.
 
+## Round 3 (final, after fix-plan phases 1–4 and bugs 1–22)
+
+Run: `unrm verify` and `unrm list` against the default `~/.claude` (read-only), 2026-12-16, unrm 0.1.0, main @ de7ef3b plus the CI commit, 558 transcripts / 901 MB, Apple Silicon (arm64). Counts only.
+
+| metric | value |
+|---|---|
+| checked | 437 |
+| exact match | 437 (**100 %**) |
+| full-content sources (Write, Read, file-history, Bash heredoc) | 419 / 419 |
+| derived sources (Edit, Bash cp) | 18 / 18 |
+| set aside: changed after all logged activity in its folder | 1 |
+| stale_match (newest unknown, disk still equals best) | 547 |
+| exact best versions that are stale | 1089 of 1534 (**71 %**) |
+| `unrm list`, warm, median of 5 | **2.9 s** |
+
+Selection bias: only files still on disk whose newest logged version is exact are checked. Skipped: newest unknown 977, missing on disk 685, binary 55, newest partial 4. Deleted, stale and unknown files are not measured, and the stale rate is high because a script whose text unrm can't read taints its whole folder (decision #9): stale means "maybe older than what you had", and most of those files still match.
+
 ## Round 1 in brief
 
 527 checked, 98.48 % exact, 0 wrong rebuilds. All 8 mismatches were stale: the disk changed after the last logged version. 5 of those came from logged writers the parser missed (`$VAR` operands, `npm install`, `git merge` ×3), 3 were outside writes. Other findings: 42 % of newest-unknown files still matched disk; `list` median was 2.73 s with one 951 s outlier. Round 2 fixed the $VAR assignments, package managers, repo-wide git, the `stale_match` counter and the `list` speed.

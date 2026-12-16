@@ -89,7 +89,7 @@ Item 9 follow-up (script-aware taint, user-approved): plain item 9 dropped real-
 
 ## Phase 6: CI
 
-28. Add Python 3.14 and a lowest-direct-deps job (`uv sync --resolution lowest-direct`). (RT-37)
+28. **Done (72671cf).** Add Python 3.14 and a lowest-direct-deps job (`uv sync --resolution lowest-direct`). (RT-37)
 
 ## Investigate (no fix yet)
 
@@ -104,13 +104,13 @@ Item 9 follow-up (script-aware taint, user-approved): plain item 9 dropped real-
 
 ## Follow-ups found while planning Phase 2
 
-- After a `cd` unrm can't follow (`cd $X`, `cd -`), a later relative overwrite of a tracked file keeps its exact label (T-261215-d9y-05). Needs a match-at-any-depth taint in replay.py.
-- An Edit/MultiEdit whose logged `originalFile` or `old_string` already contains U+FFFD can still come out exact (from the item-10 plan).
-- `env -C dir cmd` is not followed (RT-28 related).
+- **Done (d7e3b33).** After a `cd` unrm can't follow (`cd $X`, `cd -`), a later relative overwrite of a tracked file keeps its exact label (T-261215-d9y-05). Needs a match-at-any-depth taint in replay.py.
+- **Done (d189837).** An Edit/MultiEdit whose logged `originalFile` or `old_string` already contains U+FFFD can still come out exact (from the item-10 plan).
+- **Done (d438e6a).** `env -C dir cmd` is not followed (RT-28 related).
 - Item 11 (window B): usage errors honour --json anywhere on the command line (before `--`), including unknown commands (`unrm --json nosuch`) and option errors raised before a command runs. No Typer internals were needed.
 - Item 13: a real path the user types now also finds files logged through a symlinked folder (realpath fallback in `commands._lookup`, before the suffix fallback). Not covered: a symlinked file whose name differs from its target, and a last component typed in a different case.
 - Item 16 (window B): consecutive `**/` in a glob collapse to one (same matches), so 20 of them in a row run in milliseconds. More than 6 separate `**/` parts is a usage error (exit 2), because each one doubles the fnmatch patterns tried. One regex with `(?:.*/)?` was measured and backtracks worse (0.37 s per deep path at 8 parts).
 - The TUI restore confirm notes (src/unrm/tui/app.py) still show the whole stale-by command. The CLI restore plan cuts it to 60 characters unless -v (261216-cij).
 - Only restore's usage line was changed to PATH...; `unrm show --help` still shows Typer's braced argument name (261216-cij). A bare `unrm restore` stays a usage error (exit 2), now with "restore needs a PATH ...".
 - No cache: deferred, user decision 2026-12-14 (fix-plan #14, HANDOFF item 22; see Decisions). Not built; revisit if logs reach several GB.
-- Item 17 stale noise: owned by window A (bugs 1-2). This is HANDOFF item 17 (over-cautious stale labels from the script taint rules), not fix-plan #17; window B left `bash.py` alone.
+- Item 17 stale noise: kept by design (decision #9). Measured 2026-12-16: 71% of exact versions are stale, 547 files `match (stale)`; ~300 of those come from scripts whose text isn't logged, ~65 from repo-wide git. Narrowed where safe: known scripts walking a literal glob taint only matches, and `unrm` itself and bare `~` operands no longer taint (61d508d). This is HANDOFF item 17 (over-cautious stale labels from the script taint rules), not fix-plan #17; window B left `bash.py` alone.
