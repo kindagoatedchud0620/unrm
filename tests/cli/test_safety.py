@@ -399,6 +399,87 @@ def test_failed_overwrite_leaves_no_tmp(
 
 
 @posix_only
+@pytest.mark.parametrize("dir_fd", [True, False])
+@pytest.mark.parametrize("changed", [False, True])
+def test_failed_overwrite_drops_twin_backup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dir_fd: bool, changed: bool
+) -> None:
+    monkeypatch.setattr(safety, "_HAS_DIR_FD", dir_fd)
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    f = proj / "f.sh"
+    f.write_bytes(b"old bytes")
+    ino = f.stat().st_ino
+    plan = plan_restore(
+        [ver(str(f), b"new")], claude_dir=tmp_path / "c", in_place=True, project=proj, force=True
+    )
+    before = sorted(p.name for p in proj.iterdir())
+
+    def boom(fd: int, buf: bytes) -> None:
+        if changed:  # someone replaces the target mid-restore: the backup holds the old inode
+            f.unlink()
+            f.write_bytes(b"someone else")
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+    monkeypatch.setattr(safety, "_write_all", boom)
+    res = apply_plan(plan, confirm=yes)
+    assert os.strerror(errno.ENOSPC) in (res[0].error or "")
+    baks = list(proj.glob("f.sh.unrm-bak-*"))
+    if changed:
+        assert f.read_bytes() == b"someone else"
+        assert [b.read_bytes() for b in baks] == [b"old bytes"]
+    else:
+        assert sorted(p.name for p in proj.iterdir()) == before
+        assert f.read_bytes() == b"old bytes"
+        assert f.stat().st_ino == ino
+
+
+@posix_only
+@pytest.mark.parametrize("dir_fd", [True, False])
+def test_failed_overwrite_race_keeps_old_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dir_fd: bool
+) -> None:
+    """The target is replaced right after the backup name is unlinked: the old bytes must
+    still exist under the backup name (re-created from the fd held before the unlink)."""
+    monkeypatch.setattr(safety, "_HAS_DIR_FD", dir_fd)
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    f = proj / "f.sh"
+    f.write_bytes(b"old bytes")
+    plan = plan_restore(
+        [ver(str(f), b"new")], claude_dir=tmp_path / "c", in_place=True, project=proj, force=True
+    )
+
+    real_write_all = safety._write_all
+
+    def boom(fd: int, buf: bytes) -> None:
+        if swapped:  # the re-created backup must write for real
+            return real_write_all(fd, buf)
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+    real_unlink = os.unlink
+    swapped: list[int] = []
+
+    def unlink_then_swap(path: str, *a: object, **kw: object) -> None:
+        real_unlink(path, *a, **kw)  # type: ignore[arg-type]
+        if ".unrm-bak-" in str(path) and not swapped:
+            swapped.append(1)
+            real_unlink(f)
+            f.write_bytes(b"someone else")
+
+    monkeypatch.setattr(safety, "_write_all", boom)
+    monkeypatch.setattr(os, "unlink", unlink_then_swap)
+    res = apply_plan(plan, confirm=yes)
+    monkeypatch.undo()
+    assert swapped
+    assert os.strerror(errno.ENOSPC) in (res[0].error or "")
+    assert "kept as f.sh.unrm-bak-" in (res[0].error or "")
+    assert f.read_bytes() == b"someone else"
+    assert [b.read_bytes() for b in proj.glob("f.sh.unrm-bak-*")] == [b"old bytes"]
+    assert list(proj.glob(".unrm-tmp-*")) == []
+
+
+@posix_only
 @pytest.mark.parametrize("err", [errno.EPERM, errno.ENOTSUP, errno.EXDEV])
 def test_overwrite_without_hardlinks_says_why(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, err: int

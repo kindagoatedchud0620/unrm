@@ -555,9 +555,10 @@ def _overwrite(parent: int | str, name: str, data: bytes, ts: str) -> None:
     st = os.stat(at(name), dir_fd=dfd, follow_symlinks=False)
     if not stat.S_ISREG(st.st_mode) or _is_link(st):
         raise OSError(f"refusing to overwrite non-regular file {name!r}")
+    bak = f"{name}.unrm-bak-{ts}"
     # fails if the backup name exists: no silent backup replacement
     try:
-        os.link(at(name), at(f"{name}.unrm-bak-{ts}"), src_dir_fd=dfd, dst_dir_fd=dfd)
+        os.link(at(name), at(bak), src_dir_fd=dfd, dst_dir_fd=dfd)
     except OSError as e:
         # what link returns on exFAT/FAT (EPERM on Linux, ENOTSUP on macOS) or across mounts (EXDEV)
         if e.errno not in (errno.EPERM, errno.ENOTSUP, errno.EXDEV):
@@ -566,13 +567,59 @@ def _overwrite(parent: int | str, name: str, data: bytes, ts: str) -> None:
             f"can't keep a backup ({e.strerror}): this filesystem has no hard links "
             "(e.g. exFAT/FAT); restore with --to <folder on another disk> instead"
         ) from e
-    tmp = _write_tmp(parent, data)
     try:
-        os.chmod(at(tmp), stat.S_IMODE(st.st_mode), dir_fd=dfd)
-        os.replace(at(tmp), at(name), src_dir_fd=dfd, dst_dir_fd=dfd)
-    except BaseException:
-        os.unlink(at(tmp), dir_fd=dfd)
+        tmp = _write_tmp(parent, data)
+        try:
+            os.chmod(at(tmp), stat.S_IMODE(st.st_mode), dir_fd=dfd)
+            os.replace(at(tmp), at(name), src_dir_fd=dfd, dst_dir_fd=dfd)
+        except BaseException:
+            os.unlink(at(tmp), dir_fd=dfd)
+            raise
+    except BaseException as e:
+        # the replace did not happen: the backup is only a second name for the original
+        note = _drop_twin_backup(parent, name, bak, st)
+        if note and isinstance(e, OSError):
+            raise OSError(e.errno, f"{e.strerror or e}; {note}") from e
         raise
+
+
+def _drop_twin_backup(parent: int | str, name: str, bak: str, orig: os.stat_result) -> str | None:
+    """Unlink bak only while it is a second name for the untouched original; keep it otherwise.
+
+    The backup is opened first and the fd held across the unlink, so if the target turns out to
+    have been replaced meanwhile, the original bytes are written back under bak from the fd.
+    Any OSError before the unlink leaves the backup as it is. Returns a note for the error
+    message when the backup had to be re-created (or could not be)."""
+    dfd = parent if isinstance(parent, int) else None
+    flags = os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC | _O_BINARY
+    want = (orig.st_dev, orig.st_ino)
+
+    def same(n: str) -> bool:
+        s = os.stat(_at(parent, n), dir_fd=dfd, follow_symlinks=False)
+        return (s.st_dev, s.st_ino) == want
+
+    try:
+        fd = os.open(_at(parent, bak), flags, dir_fd=dfd)
+    except OSError:
+        return None
+    try:
+        held = os.fstat(fd)
+        if (held.st_dev, held.st_ino) != want or not (same(bak) and same(name)):
+            return None  # not (or no longer) a twin of the original: it may be the only copy
+        os.unlink(_at(parent, bak), dir_fd=dfd)
+        with contextlib.suppress(OSError):  # target missing or unreadable: treat as changed
+            if same(name):
+                return None
+        try:
+            with os.fdopen(os.dup(fd), "rb") as src:
+                _write_new(parent, bak, src.read())
+        except OSError:
+            return f"the original was replaced meanwhile and {bak} could not be re-created"
+        return f"the original was replaced meanwhile, so it is kept as {bak}"
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
 
 
 _IN_CLAUDE = "it is inside the claude dir"
