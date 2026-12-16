@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import threading
 import time
 from pathlib import Path
@@ -159,6 +160,24 @@ async def test_stale_match_status_shown(fake, monkeypatch) -> None:
         rows = {str(r[4]): str(r[1]) for r in (t.get_row_at(i) for i in range(t.row_count))}
         assert rows["/proj/src/app.py"] == "match (stale)"
         assert rows["/proj/README.md"] == "changed"
+
+
+async def test_restore_notes_cut_long_stale_command(fake, monkeypatch) -> None:
+    """The restore confirm reason cuts a long stale-by command like the CLI plan (9014579)."""
+    cmd = "sed -i " + "s/a/b/;" * 50 + " gone.py"
+    index = fakes.make_index()
+    rec = index.files["/proj/src/gone.py"]  # MISSING
+    rec.stale_by = dataclasses.replace(rec.versions[2], command=cmd)
+    monkeypatch.setattr(api, "scan", lambda claude_dir, flt=None, progress=None: index)
+    app = UnrmApp(Path("/fake"))
+    async with app.run_test() as pilot:
+        await started(app, pilot)
+        app.query_one("#files", DataTable).move_cursor(row=paths(app).index("/proj/src/gone.py"))
+        await pilot.pause()
+        await pilot.press("r")
+        (row,) = _plan_rows(app)
+        assert "older than last change (`" + cmd[:59] + "…`" in row[2]
+        assert cmd not in row[2]
 
 
 @pytest.mark.parametrize(

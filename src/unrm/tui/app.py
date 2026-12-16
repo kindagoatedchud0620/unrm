@@ -379,7 +379,7 @@ class UnrmApp(App[None]):
             self.notify(clean(f"Could not plan restore: {e}"), severity="error", markup=False)
             return
         notes = {
-            r.path: "; ".join(x for x in (stale_note(r), *warning_notes(r.best)) if x)
+            r.path: "; ".join(x for x in (stale_note(r, full=False), *warning_notes(r.best)) if x)
             for r in recs
             if r.best
         }
