@@ -18,7 +18,7 @@ from hypothesis import strategies as st
 from tests.fixturegen import Tree, canon, dumps, sha256
 from unrm.engine import api, replay
 from unrm.engine.bash import _fragments
-from unrm.engine.records import _HINT_PATH, DUP_CONFLICT, LOSSY_READ, parse_ts
+from unrm.engine.records import _HINT_PATH, DUP_CONFLICT, LOSSY_EDIT, LOSSY_READ, parse_ts
 from unrm.engine.replay import SKEW
 
 
@@ -596,6 +596,35 @@ def test_normal_read_stays_exact(tmp_path: Path, old: bool) -> None:
     assert rec.best is not None
     assert rec.best.quality is api.Quality.EXACT
     assert rec.versions[-1].note is None
+
+
+@pytest.mark.parametrize("original", [True, False])
+@pytest.mark.parametrize("multi", [False, True])
+def test_lossy_edit_is_unknown(tmp_path: Path, multi: bool, original: bool) -> None:
+    # bug 5: Claude Code showed a non-UTF-8 file with U+FFFD; editing that text can't give the
+    # real bytes back, so the result is unknown, not exact
+    t = Tree(tmp_path)
+    s = t.session()
+    t.files[canon(s.abs("data.csv"))] = "caf\ufffd,1\nend\n"  # a latin-1 file as Claude saw it
+    if multi:
+        s.multi_edit("data.csv", [("end", "END")], original=original)
+    else:
+        s.edit("data.csv", "caf\ufffd,1", "cafe,1", original=original)
+    rec = rec_of(scan(t), s.abs("data.csv"))
+    last = rec.versions[-1]
+    assert last.quality is api.Quality.UNKNOWN
+    if original or not multi:  # with neither a logged original nor U+FFFD in old_string, the
+        assert last.note == LOSSY_EDIT  # file was never seen whole: unknown for that reason
+    assert rec.best is None
+
+
+def test_normal_edit_after_lossy_check_stays_exact(tmp_path: Path) -> None:
+    t = Tree(tmp_path)
+    s = t.session()
+    s.write("a.txt", "one\ntwo\n")
+    s.edit("a.txt", "two", "2")
+    rec = rec_of(scan(t), s.abs("a.txt"))
+    assert rec.best is not None and rec.best.quality is api.Quality.EXACT
 
 
 def test_lossy_read_after_write_keeps_best(tmp_path: Path) -> None:

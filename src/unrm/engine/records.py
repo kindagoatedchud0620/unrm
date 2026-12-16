@@ -71,6 +71,7 @@ _MISSING = object()
 READ_LINE_CAP = 2000
 DUP_CONFLICT = "a duplicate record with the same id but different content was ignored"
 LOSSY_READ = "read showed replacement characters; file is probably not UTF-8"
+LOSSY_EDIT = "edited text showed replacement characters; file is probably not UTF-8, state unknown"
 _CUT_MARKS = ("[truncated]", "... (truncated)")
 
 
@@ -472,6 +473,9 @@ class Scanner:
                     st.unknown_shapes["Edit:shape"] += 1
                     return
                 ra = tur_d.get("replaceAll", inp.get("replace_all")) is True
+                if _lossy(base, old):  # bug 5: the bytes behind U+FFFD are gone
+                    ev("unknown", p, Source.EDIT, note=LOSSY_EDIT)
+                    return
                 ev("edit", p, Source.EDIT, (base, [(old, new, ra)], hunks, um))
                 return
             edits = tur_d.get("edits") if isinstance(tur_d.get("edits"), list) else inp.get("edits")
@@ -483,6 +487,9 @@ class Scanner:
                     return
                 ops.append((o, n, e.get("replace_all") is True))
             base = base or _s(tur_d, "originalFileContents")
+            if _lossy(base, *(o for o, _, _ in ops)):
+                ev("unknown", p, Source.MULTI_EDIT, note=LOSSY_EDIT)
+                return
             ev("edit", p, Source.MULTI_EDIT, (base, ops, hunks, um))
         elif name == "NotebookEdit":
             p = self._path(_s(inp, "notebook_path") or _s(inp, "file_path"), cwd)
@@ -640,3 +647,9 @@ class Scanner:
                 if p:
                     note = "changed outside Claude (stale read hint); state unknown"
                     ev("unknown", p, Source.BASH_UNTRACKED, soft=True, note=note, **kw)
+
+
+def _lossy(*texts: str | None) -> bool:
+    """Text Claude Code showed with U+FFFD: the file was decoded lossily (not UTF-8). shortcut: a
+    real UTF-8 file that contains U+FFFD is downgraded too (the safe direction)."""
+    return any(t is not None and "\ufffd" in t for t in texts)
