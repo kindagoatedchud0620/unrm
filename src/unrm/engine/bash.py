@@ -9,6 +9,8 @@ parse() turns one Bash tool command into file operations on canonical paths:
   ("tree", dir, sub)               repo-wide git `sub`: every tracked path under dir (soft)
   ("untrackedtree", path)          operand of an unknown command: path and all under it (soft)
   ("untrackedglob", pattern, rec)  soft untracked for tracked paths matching a glob
+  ("anywhere", suffix, tree)       a relative target after a cd we couldn't follow: every tracked
+                                   path ending in /suffix (and below it, if tree) is unknown (soft)
   ("script", script|None, dir)     a script ran in dir: replay taints what its known text names,
                                    or all of dir when the text is unknown (soft)
 """
@@ -363,8 +365,67 @@ def parse(command: str, cwd: str | None) -> Parsed:
         redirects = [(op, _subst(t, env)) for op, t in redirects]
         if ok:
             _assignments(words, env)
-        cwd = _command(words, redirects, seg_docs, cwd, ok, res, dirs)
+        # an unknown cwd resolves against a placeholder folder, so its targets can be relocated
+        nxt = _command(words, redirects, seg_docs, cwd or _LOST, ok, res, dirs)
+        cwd = None if nxt is None or _lost_suffix(nxt) is not None else nxt
+    _relocate(res)
     return res
+
+
+# bug 3 (T-261215-d9y-05): a stand-in for a cwd we can't follow. Deep, so `..` stays inside it.
+_LOST = "/__unrm_lost_cwd__/d1/d2/d3/d4/d5/d6/d7/d8"
+_LOST_PARTS = _LOST.split("/")
+
+
+def _lost_suffix(path: str) -> str | None:
+    """The part of a placeholder-resolved path below the unknown folder ("" for the folder
+    itself), or None for a real path."""
+    parts = path.split("/")
+    if len(parts) < 2 or parts[1] != _LOST_PARTS[1]:
+        return None
+    i = 0
+    while i < min(len(parts), len(_LOST_PARTS)) and parts[i] == _LOST_PARTS[i]:
+        i += 1
+    return "/".join(parts[i:])
+
+
+def _relocate(res: Parsed) -> None:
+    """Turn ops on placeholder paths into soft "this name, in any folder" taints. A whole unknown
+    folder (a script or tree writer run there) names nothing we can place: count it unparsed."""
+    out: list[Op] = []
+    for op in res.ops:
+        k = op[0]
+        if k in ("mv", "cp"):
+            moved = [*op[1], op[2]]
+            if not any(_lost_suffix(p) is not None for p in moved):
+                out.append(op)
+                continue
+            for p in moved:
+                suf = _lost_suffix(p)
+                if suf is None:
+                    out.append(("untrackedtree", p))
+                elif suf:
+                    out.append(("anywhere", suf, True))
+                else:
+                    res.unparsed += 1
+            continue
+        paths = [x for x in op[1:] if isinstance(x, str) and x.startswith("/")]
+        sufs = [_lost_suffix(p) for p in paths]
+        if all(x is None for x in sufs):
+            out.append(op)
+            continue
+        suf = next(x for x in sufs if x is not None)
+        tree = k == "untrackedtree" or (k == "rm" and op[2])
+        # a whole tree only for a name that looks like a path: a bare `src` would hit every project
+        if (
+            k in ("rm", "heredoc", "untracked", "untrackedtree")
+            and suf
+            and (not tree or "/" in suf or "." in suf)
+        ):
+            out.append(("anywhere", suf, tree))
+        else:  # globs, trees, scripts in an unknown folder
+            res.unparsed += 1
+    res.ops = out
 
 
 def _subst(word: str, env: dict[str, str]) -> str:

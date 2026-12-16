@@ -315,8 +315,11 @@ def run(events: Iterable[Ev]) -> dict[str, PathLog]:
     # RT-08: directory key -> child keys, so a subtree or a glob only visits what it can match
     kids: dict[str, set[str]] = {}
 
+    names: dict[str, set[str]] = {}  # last component -> keys of files and folders (bug 3)
+
     def index(gk: str) -> None:
         while gk != "/" and "/" in gk:
+            names.setdefault(gk[gk.rindex("/") + 1 :], set()).add(gk)
             parent = gk[: gk.rindex("/")] or "/"
             have = kids.get(parent)
             if have is not None:
@@ -446,6 +449,14 @@ def run(events: Iterable[Ev]) -> dict[str, PathLog]:
                     if k == "mv":
                         apply(disp, derived(ev, "rm", disp, target))
                     apply(target, derived(ev, "set", target, st))
+        elif k == "unknown_anywhere":  # bug 3: a relative name after a cd we couldn't follow
+            suffix, tree = ev.data
+            tail = group_key("/" + suffix)
+            nodes = sorted(
+                n for n in names.get(tail[tail.rindex("/") + 1 :], ()) if n.endswith(tail)
+            )
+            for g in sorted({n for n in nodes if n in logs} | set(below(nodes) if tree else ())):
+                apply(logs[g].display, derived(ev, "unknown", logs[g].display))
         elif k == "script":
             for g in script_hits(ev):
                 apply(logs[g].display, derived(ev, "unknown", logs[g].display))

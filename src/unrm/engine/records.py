@@ -622,6 +622,11 @@ class Scanner:
                 # run from the home folder: only files directly in it, not every project below
                 shallow = op[2] == self.home
                 ev("script", op[2], Source.BASH_UNTRACKED, (op[1], shallow), note=note, **kw)
+            elif k == "anywhere":
+                note = (
+                    "may have been changed by Bash in a folder unrm could not follow; state unknown"
+                )
+                ev("unknown_anywhere", None, Source.BASH_UNTRACKED, (op[1], op[2]), note=note, **kw)
             elif k == "untrackedglob":
                 note = "may have been changed by Bash; state unknown"
                 ev("unknown_glob", op[1], Source.BASH_UNTRACKED, op[2], note=note, **kw)

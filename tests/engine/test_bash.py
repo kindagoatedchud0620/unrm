@@ -36,7 +36,8 @@ def test_unparseable_operands_are_counted() -> None:
 def test_cd_chains() -> None:
     assert ops("cd sub && rm x.txt") == [("rm", "/w/p/sub/x.txt", False)]
     assert ops("cd /abs; cd ../b\nrm f") == [("rm", "/b/f", False)]
-    assert parse("cd $D && rm f", CWD).ops == []  # cwd unknown -> relative operand unusable
+    # cwd unknown: the relative operand could be any tracked file named f (bug 3)
+    assert parse("cd $D && rm f", CWD).ops == [("anywhere", "f", False)]
 
 
 def test_mv_into_dir_rules() -> None:
@@ -78,7 +79,7 @@ def test_redirects_and_catch_all() -> None:
 
 def test_no_cwd() -> None:
     assert ops("rm /abs/x", None) == [("rm", "/abs/x", False)]
-    assert parse("rm rel", None).unparsed == 1
+    assert parse("rm rel", None).ops == [("anywhere", "rel", False)]
     assert hard("echo ok") == []
 
 
@@ -346,8 +347,11 @@ def test_cwd_moves_inside_one_command() -> None:  # RT-28
         "f() { cd sub; }; rm f",
         "(cd sub; case $x in y) ;; esac); rm f",
     ):
-        r = parse(cmd, CWD)
-        assert r.ops == [] and r.unparsed >= 1, cmd
-    assert ops("pushd $D && rm f && popd && rm g") == [("rm", "/w/p/g", False)]
+        r = parse(cmd, CWD)  # never placed on a real path; any tracked file named f is unknown
+        assert r.ops == [("anywhere", "f", False)], (cmd, r.ops)
+    assert ops("pushd $D && rm f && popd && rm g") == [
+        ("anywhere", "f", False),
+        ("rm", "/w/p/g", False),
+    ]
     assert ops("cd $D && rm /abs/f") == [("rm", "/abs/f", False)]
     assert ops("case $x in y) rm f;; esac") == [("rm", "/w/p/f", False)]

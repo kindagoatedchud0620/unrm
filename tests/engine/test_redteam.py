@@ -884,6 +884,35 @@ def test_rt28_unfollowable_cd_never_fabricates(tmp_path: Path, cmd: str) -> None
         assert all(v.source.value != "Bash heredoc" for v in rec_of(idx, s.abs(rel)).versions), rel
 
 
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "cd $D && echo x > a.txt",
+        "cd - && cat > a.txt <<'EOF'\nnew\nEOF",
+        "cd $D; rm a.txt",
+        "cd $D && sed -i s/a/b/ a.txt",
+        "cd $D && mv b.txt a.txt",
+        "cd $(git rev-parse --show-toplevel) && echo x >> sub/a.txt",
+    ],
+)
+def test_unfollowable_cd_then_relative_write_is_never_exact(tmp_path: Path, cmd: str) -> None:
+    # bug 3 (T-261215-d9y-05): after a cd we can't follow, a relative target could be any file
+    # with that name; every tracked file it may name is stale, none keeps an exact label
+    t = Tree(tmp_path)
+    s = t.session()
+    s.write("a.txt", "keep\n")
+    s.write("sub/a.txt", "orig\n")
+    s.write("other/z.txt", "z\n")
+    s.bash(cmd)
+    idx = scan(t)
+    hit = "sub/a.txt" if "sub/a.txt" in cmd else "a.txt"
+    for rel in {"a.txt", "sub/a.txt"} if hit == "a.txt" else {"sub/a.txt"}:
+        rec = rec_of(idx, s.abs(rel))
+        assert rec.stale_by is not None or (rec.best and rec.best.quality is not api.Quality.EXACT)
+        assert rec.best is not None and api.content(rec, rec.best) in (b"keep\n", b"orig\n")
+    assert rec_of(idx, s.abs("other/z.txt")).stale_by is None
+
+
 # fix-plan #9 (SE#2): scripts run by file name ------------------------------------------
 
 
