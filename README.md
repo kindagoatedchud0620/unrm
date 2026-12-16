@@ -8,12 +8,12 @@ unrm is a local CLI and TUI. It rebuilds files from Claude Code's own logs under
 
 ## Install
 
+unrm isn't on PyPI yet. Install it from the root of a clone of this repository:
+
 ```sh
-uv tool install unrm
+uv tool install .
 # or
-pipx install unrm
-# or try it once without installing
-uvx unrm
+pipx install .
 ```
 
 You need Python 3.10 or newer. Run bare `unrm` in a terminal to open the interactive browser (TUI). The subcommands below work anywhere.
