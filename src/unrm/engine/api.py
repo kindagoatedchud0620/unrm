@@ -170,7 +170,8 @@ class DoctorReport:
 
 
 # (transcripts_done, transcripts_total). Also called once per decoded record inside a
-# transcript, with done unchanged; raise to cancel.
+# transcript, with done unchanged, and once per file while records are built (done == total);
+# raise to cancel.
 Progress = Callable[[int, int], None]
 
 

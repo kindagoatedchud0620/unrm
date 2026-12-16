@@ -10,7 +10,7 @@ from textual.widgets import DataTable, Static
 from tests.fixturegen import Tree
 from tests.tui import fakes
 from unrm.cli import safety
-from unrm.engine import api, records
+from unrm.engine import api, core, records
 from unrm.tui.app import RestoreScreen, UnrmApp, matches
 
 pytestmark = pytest.mark.asyncio
@@ -161,26 +161,32 @@ async def test_stale_match_status_shown(fake, monkeypatch) -> None:
         assert rows["/proj/README.md"] == "changed"
 
 
-async def test_quit_cancels_scan(monkeypatch, tmp_path) -> None:
-    """RT-36: q inside one big transcript stops the real engine scan within 1 s."""
+@pytest.mark.parametrize(
+    ("mod", "name", "n"),
+    [(records, "parse_ts", 2000), (core, "_record", 1000)],
+    ids=["in-transcript", "per-file"],
+)
+async def test_quit_cancels_scan(monkeypatch, tmp_path, mod, name, n) -> None:
+    """RT-36: q stops the real engine scan within 1 s, inside one big transcript and
+    (item 14) in the per-file record-building loop after every transcript has streamed."""
     t = Tree(tmp_path)
     s = t.session()
     for i in range(1000):
         s.write(f"f{i}.txt", "x\n")
     t.finish()  # one transcript, 2000 decoded records
-    real_ts, real_scan = records.parse_ts, api.scan
+    real, real_scan = getattr(mod, name), api.scan
     calls = 0
     mid, stopped, abort = threading.Event(), threading.Event(), threading.Event()
     stop_at = [0.0]
 
-    def slow_ts(v):
+    def slow(*a):
         nonlocal calls
         calls += 1
         if calls == 20:
             mid.set()
         if not abort.is_set():
-            time.sleep(0.005)  # uncancelled: 2000 records x >= 5 ms > 10 s
-        return real_ts(v)
+            time.sleep(0.01)  # uncancelled: >= 1000 calls x 10 ms > 10 s, so stopped.wait(5) fails
+        return real(*a)
 
     def scan(*a, **k):
         try:
@@ -189,7 +195,7 @@ async def test_quit_cancels_scan(monkeypatch, tmp_path) -> None:
             stop_at[0] = time.perf_counter()
             stopped.set()
 
-    monkeypatch.setattr(records, "parse_ts", slow_ts)
+    monkeypatch.setattr(mod, name, slow)
     monkeypatch.setattr(api, "scan", scan)
     app = UnrmApp(t.claude)
     try:
@@ -199,7 +205,7 @@ async def test_quit_cancels_scan(monkeypatch, tmp_path) -> None:
             await pilot.press("q")
         assert stopped.wait(5)
         assert stop_at[0] - t0 < 1.0
-        assert calls < 2000
+        assert calls < n
     finally:
         abort.set()
 
