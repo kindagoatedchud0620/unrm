@@ -467,7 +467,14 @@ def _command(
         words = []
     while words and re.match(r"^[A-Za-z_]\w*=", words[0]):
         words = words[1:]
-    words = _unwrap(words)
+    words, moved = _unwrap(words)
+    if moved:  # bug 4: the shell handles redirects in its cwd; the command runs in the new folder
+        inner = cwd
+        for d in moved:
+            inner = _resolve(d, inner) if inner else None
+        _command([], redirects, [], cwd, ok, res, dirs)
+        _command(words, [], docs, inner or _LOST, ok, res, dirs)
+        return cwd
     name = posixpath.basename(words[0]) if words else ""
 
     heredoc_full = (
@@ -595,9 +602,11 @@ def _chdir(name: str, args: list[str], cwd: str | None, dirs: list[str | None]) 
     return None
 
 
-def _unwrap(words: list[str]) -> list[str]:
+def _unwrap(words: list[str]) -> tuple[list[str], list[str]]:
     """Strip `sudo`, `env A=1`, `timeout 60`, `nice -n 5`, `uv run`, `npx`, and `python -m X` -> X
-    (only for X in _PY_MODULES)."""
+    (only for X in _PY_MODULES). Also returns the folders the wrappers move the command into
+    (`env -C dir`, `uv run --directory dir`), in order."""
+    moved: list[str] = []
     while words:
         head = posixpath.basename(words[0])
         rest = words[1:]
@@ -605,18 +614,38 @@ def _unwrap(words: list[str]) -> list[str]:
             verb = _RUNNERS[head]
             if verb:
                 if not rest or rest[0] != verb:
-                    return words
+                    return words, moved
                 rest = rest[1:]
         elif head == "timeout":
             rest = _skip_opts(rest, head)[1:]  # the duration
         elif _INTERPRETERS.match(head) and head.startswith("python"):
             if rest[:1] != ["-m"] or len(rest) < 2 or rest[1] not in _PY_MODULES:
-                return words
+                return words, moved
             rest = rest[1:]
         elif head not in _WRAPPERS:
-            return words
+            return words, moved
+        moved += _chdir_opts(rest, head)
         words = _skip_opts(rest, head)
-    return words
+    return words, moved
+
+
+_CHDIR_OPTS = {"env": ("-C", "--chdir"), "uv": ("--directory",)}
+
+
+def _chdir_opts(words: list[str], head: str) -> list[str]:
+    """Folder values of a wrapper's own change-directory options, before its command."""
+    flags = _CHDIR_OPTS.get(head, ())
+    out: list[str] = []
+    for i, w in enumerate(_opts_only(words, head)):
+        if w in flags and i + 1 < len(words):
+            out.append(words[i + 1])
+        elif "=" in w and w.split("=", 1)[0] in flags:
+            out.append(w.split("=", 1)[1])
+    return out
+
+
+def _opts_only(words: list[str], head: str) -> list[str]:
+    return words[: len(words) - len(_skip_opts(words, head))]
 
 
 def _skip_opts(words: list[str], head: str) -> list[str]:

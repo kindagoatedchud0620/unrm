@@ -355,3 +355,16 @@ def test_cwd_moves_inside_one_command() -> None:  # RT-28
     ]
     assert ops("cd $D && rm /abs/f") == [("rm", "/abs/f", False)]
     assert ops("case $x in y) rm f;; esac") == [("rm", "/w/p/f", False)]
+
+
+def test_env_chdir_moves_only_the_command() -> None:
+    # bug 4: `env -C dir cmd` runs cmd in dir; the shell's own redirects stay in the outer cwd
+    assert ops("env -C sub rm a.txt") == [("rm", "/w/p/sub/a.txt", False)]
+    assert ops("env --chdir=sub rm a.txt") == [("rm", "/w/p/sub/a.txt", False)]
+    assert ops("env -C sub rm a.txt && rm b.txt") == [
+        ("rm", "/w/p/sub/a.txt", False),
+        ("rm", "/w/p/b.txt", False),
+    ]
+    assert ("untracked", "/w/p/out.txt", True) in ops("env -C sub ls > out.txt")
+    assert ops("uv run --directory sub rm a.txt") == [("rm", "/w/p/sub/a.txt", False)]
+    assert ops("env -C $D rm a.txt") == [("anywhere", "a.txt", False)]
