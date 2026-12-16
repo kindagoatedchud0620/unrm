@@ -869,5 +869,6 @@ def test_help_epilog_wraps_greedily(env, monkeypatch, width: int, args: list[str
     lines = _epilog_lines(_plain(run(*args).stdout), epilog)
     for cur, nxt in pairwise(lines):
         if cur and nxt:  # a break inside a paragraph only where the next word did not fit
-            assert len(cur) + 1 + len(nxt.split()[0]) > width - 2, (cur, nxt)
+            # panel padding takes 2 columns; Rich on Windows keeps one more back
+            assert len(cur) + 1 + len(nxt.split()[0]) > width - 3, (cur, nxt)
     assert all("\n" not in p for p in cli.EPILOG.split("\n\n") + cli.RESTORE_EPILOG.split("\n\n"))
