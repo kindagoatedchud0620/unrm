@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-import os
-
-from unrm.engine.bash import parse
+from unrm.engine.bash import _HOME, parse
 
 CWD = "/w/p"
 
@@ -374,7 +372,7 @@ def test_env_chdir_moves_only_the_command() -> None:
 
 def test_unrm_itself_and_bare_home_operands_do_not_taint() -> None:
     # newcomer test drive: `unrm restore --dry-run ~` marked every file under home unknown
-    home = os.path.expanduser("~")
+    home = _HOME  # canonical form (forward slashes on Windows too)
     assert ops("unrm list --project ~") == []
     assert ops("unrm restore --dry-run ~") == []
     assert ops("unrm restore src --to /tmp/out") == []
