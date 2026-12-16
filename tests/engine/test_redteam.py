@@ -16,7 +16,7 @@ from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 
 from tests.fixturegen import Tree, canon, dumps, sha256
-from unrm.engine import api, replay
+from unrm.engine import api, core, replay
 from unrm.engine.bash import _fragments
 from unrm.engine.records import _HINT_PATH, DUP_CONFLICT, LOSSY_EDIT, LOSSY_READ, parse_ts
 from unrm.engine.replay import SKEW
@@ -836,6 +836,37 @@ def test_timeline_diffs_replay_once(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     for a, b in zip(rec.versions, rec.versions[1:], strict=False):
         api.unified_diff(a, b)
     assert calls <= len(rec.versions)
+
+
+def test_going_back_replays_from_a_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(core, "_EVERY", 8, raising=False)  # raising=False: red on the bound at HEAD
+    t = Tree(tmp_path)
+    s = t.session()
+    s.write("f.txt", "".join(f"l{i}\n" for i in range(120)))
+    for i in range(120):
+        s.edit("f.txt", f"l{i}\n", f"L{i}\n", original=False)
+    vs = rec_of(scan(t), s.abs("f.txt")).versions
+    assert len(vs) == 121
+    calls = 0
+    real = replay.step
+
+    def counting(state: Any, ev: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return real(state, ev)
+
+    monkeypatch.setattr(replay, "step", counting)
+    api.unified_diff(vs[-2], vs[-1])
+    api.unified_diff(vs[-3], vs[-2])  # may replay once from the start and saves the checkpoints
+    for i in range(len(vs) - 3, 0, -1):
+        calls = 0
+        diff = api.unified_diff(vs[i - 1], vs[i])
+        assert (
+            "(content not available)" not in diff
+        )  # content() sha256-checks every rebuilt version
+        assert calls <= 8 + 1  # bounded by replay steps, not time
 
 
 def test_content_refuses_changed_backup(tmp_path: Path) -> None:

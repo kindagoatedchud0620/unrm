@@ -32,7 +32,7 @@ from unrm.engine.api import (
 )
 from unrm.engine.paths import canon, group_key, is_windows, under
 from unrm.engine.records import Scanner
-from unrm.engine.replay import PathLog, advance, run, state_bytes
+from unrm.engine.replay import UNKNOWN, PathLog, advance, run, state_bytes
 
 DISK_CAP = 50 * 1024 * 1024
 _MIN = datetime.min.replace(tzinfo=timezone.utc)
@@ -208,18 +208,32 @@ def scan(claude_dir: Path, flt: Filter | None = None, progress: Progress | None 
     return Index(files=files, stats=stats)
 
 
+_EVERY = 64  # the fewest events between replay checkpoints
+
+
 def _replay_to(rec: FileRecord, i: int) -> bytes | None:
-    """Bytes of draft i, replayed forward from the first event with the scan's own rules."""
+    """Bytes of draft i, replayed with the scan's own rules from the cursor or a checkpoint."""
     evs = getattr(rec, "_unrm_evs", [])
     cur = getattr(rec, "_unrm_cursor", None)
     # (events consumed, index of the first draft the last event emitted, those drafts, scratch log)
-    k, base, drafts, log = cur if cur is not None and i >= cur[1] else (0, 0, [], PathLog(rec.path))
-    # shortcut: going back restarts the replay from the first event (O(i) steps), add periodic
-    # checkpoints if the TUI's up-arrow diff feels slow on huge histories
+    # a checkpoint is (events consumed, first draft index, those drafts, log state, log bases copy)
+    cps = getattr(rec, "_unrm_cps", None)
+    if cps is None and cur is not None and i < cur[1]:
+        # checkpoints start on the first step back, so forward-only callers keep no extra texts
+        cps = rec._unrm_cps = []  # type: ignore[attr-defined]
+    cp = next((c for c in reversed(cps or []) if c[1] <= i), None)
+    if cur is not None and cur[1] <= i and (cp is None or cp[1] <= cur[1]):
+        k, base, drafts, log = cur
+    else:
+        k, base, drafts, state, bases = cp or (0, 0, [], UNKNOWN, {})
+        log = PathLog(rec.path, state=state, bases={t: set(p) for t, p in bases.items()})
+    every = max(_EVERY, len(evs) // 16)  # at most ~16 checkpoints, each keeps one file text alive
     while i >= base + len(drafts) and k < len(evs):
         base += len(drafts)
         drafts = advance(log, evs[k])
         k += 1
+        if cps is not None and k == (len(cps) + 1) * every:
+            cps.append((k, base, drafts, log.state, {t: set(p) for t, p in log.bases.items()}))
     rec._unrm_cursor = (k, base, drafts, log)  # type: ignore[attr-defined]
     return state_bytes(drafts[i - base].state) if base <= i < base + len(drafts) else None
 
