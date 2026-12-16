@@ -673,6 +673,40 @@ def test_lossy_read_after_write_keeps_best(tmp_path: Path) -> None:
     assert rec.versions[-1].note == LOSSY_READ
 
 
+@pytest.mark.parametrize("prior", ["new", "own", "lossy"])
+def test_write_with_fffd_stays_exact(tmp_path: Path, prior: str) -> None:
+    # item 18: a Write's text is what Claude Code wrote, so a U+FFFD in it is real (UTF-8
+    # EF BF BD); a logged original that shows U+FFFD is a lossy view, not an exact version
+    t = Tree(tmp_path)
+    s = t.session()
+    if prior == "own":
+        s.write("data.csv", "caf�,1\n")
+    elif prior == "lossy":
+        t.files[canon(s.abs("data.csv"))] = "caf�,1\n"  # a latin-1 file as Claude saw it
+    s.write("data.csv", "caf�,2\n")
+    rec = rec_of(scan(t), s.abs("data.csv"))
+    assert [v.source for v in rec.versions] == [api.Source.WRITE] * (2 if prior == "own" else 1)
+    assert all(v.quality is api.Quality.EXACT for v in rec.versions)
+    assert rec.best is not None and rec.best.source is api.Source.WRITE
+    assert api.content(rec, rec.best) == b"caf\xef\xbf\xbd,2\n"
+
+
+@pytest.mark.parametrize("multi", [False, True])
+def test_edit_adding_fffd_stays_exact(tmp_path: Path, multi: bool) -> None:
+    t = Tree(tmp_path)
+    s = t.session()
+    s.write("a.txt", "one\ntwo\n")
+    if multi:
+        s.multi_edit("a.txt", [("two", "t�o")])
+    else:
+        s.edit("a.txt", "two", "t�o")
+    rec = rec_of(scan(t), s.abs("a.txt"))
+    assert rec.best is not None
+    assert rec.best.source is (api.Source.MULTI_EDIT if multi else api.Source.EDIT)
+    assert rec.best.quality is api.Quality.EXACT
+    assert api.content(rec, rec.best) == "one\nt�o\n".encode()
+
+
 # RT-31 ---------------------------------------------------------------------------------
 
 

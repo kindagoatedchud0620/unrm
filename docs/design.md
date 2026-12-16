@@ -83,6 +83,7 @@ The state machine has `state ∈ {ABSENT, EXACT(bytes), PARTIAL(lines map), UNKN
 - UNTRACKED → UNKNOWN, until the next FULL/BASE.
 - ABSENT (file-history null backup) → ABSENT.
 - Byte rules: content is treated as UTF-8 text `str` from JSON, encoded back as UTF-8. Line endings are exactly what is in the strings (CRLF is preserved because we never split/join except for Read prefix stripping, which keeps `\r`). The trailing newline is exactly as given. Binary: image Reads mark `binary=True` with no content.
+- U+FFFD (item 18): Claude Code shows a file that is not valid UTF-8 with U+FFFD, so a lossy view is never exact: a Read showing it is UNKNOWN (LOSSY_READ), an Edit/MultiEdit whose original or old_string shows it is UNKNOWN (LOSSY_EDIT), and a Write's originalFile showing it is dropped (no BASE version). Text Claude Code itself wrote stays EXACT even when it contains U+FFFD (a Write's content, an Edit's new_string; restored as UTF-8 EF BF BD). Trade-off: an Edit of a valid UTF-8 file that really contains U+FFFD is UNKNOWN too, which is the safe direction.
 
 `best` = the newest EXACT version, else the newest PARTIAL, ignoring ABSENT/UNKNOWN. A restore uses `best` (or `version_at(T)`), so a deleted file restores to its last known content.
 

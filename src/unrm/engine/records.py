@@ -490,6 +490,8 @@ class Scanner:
                 if body is None:
                     st.unknown_shapes["Write:no-content"] += 1
                     return
+                if _lossy(base):  # item 18: bytes behind U+FFFD are gone, no exact original
+                    base = None
                 ev("full", p, Source.WRITE, (body, base))
                 return
             hunks = tur_d.get("structuredPatch")
