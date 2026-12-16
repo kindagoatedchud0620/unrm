@@ -112,3 +112,5 @@ Item 9 follow-up (script-aware taint, user-approved): plain item 9 dropped real-
 - Item 16 (window B): consecutive `**/` in a glob collapse to one (same matches), so 20 of them in a row run in milliseconds. More than 6 separate `**/` parts is a usage error (exit 2), because each one doubles the fnmatch patterns tried. One regex with `(?:.*/)?` was measured and backtracks worse (0.37 s per deep path at 8 parts).
 - The TUI restore confirm notes (src/unrm/tui/app.py) still show the whole stale-by command. The CLI restore plan cuts it to 60 characters unless -v (261216-cij).
 - Only restore's usage line was changed to PATH...; `unrm show --help` still shows Typer's braced argument name (261216-cij). A bare `unrm restore` stays a usage error (exit 2), now with "restore needs a PATH ...".
+- No cache: deferred, user decision 2026-12-14 (fix-plan #14, HANDOFF item 22; see Decisions). Not built; revisit if logs reach several GB.
+- Item 17 stale noise: owned by window A (bugs 1-2). This is HANDOFF item 17 (over-cautious stale labels from the script taint rules), not fix-plan #17; window B left `bash.py` alone.
