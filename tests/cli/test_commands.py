@@ -15,7 +15,7 @@ from typer.testing import CliRunner
 from unrm.cli import commands as cli
 from unrm.cli.commands import app, parse_time
 from unrm.cli.text import local_ts
-from unrm.engine import api
+from unrm.engine import api, paths
 from unrm.engine.api import DiskStatus
 
 from .fakes import FakeEngine, record, sample_index, ver
@@ -189,7 +189,7 @@ def test_restore_in_place(env, tmp_path: Path) -> None:
     proj = tmp_path / "proj"
     proj.mkdir()
     (proj / "keep.txt").write_bytes(b"mine")
-    p_new, p_keep = (proj / "new.txt").as_posix(), (proj / "keep.txt").as_posix()  # engine keys
+    p_new, p_keep = (paths.canon((proj / n).as_posix()) or "" for n in ("new.txt", "keep.txt"))
     eng.index.files[p_new] = record(p_new, [ver(p_new, b"new\n")])
     eng.index.files[p_keep] = record(p_keep, [ver(p_keep, b"theirs")], DiskStatus.CHANGED)
     assert run("restore", p_new, "--in-place").exit_code == 2  # needs --project
@@ -218,7 +218,8 @@ def test_restore_force_with_tty_confirms(
     proj.mkdir()
     f = proj / "f.txt"
     f.write_bytes(b"old")
-    eng.index.files[str(f)] = record(str(f), [ver(str(f), b"new")], DiskStatus.CHANGED)
+    k = paths.canon(str(f)) or ""  # engine key: /private/var/... is /var/... on macOS
+    eng.index.files[k] = record(k, [ver(k, b"new")], DiskStatus.CHANGED)
     monkeypatch.setattr(cli, "_stdin_is_tty", lambda: True)
     args = ("restore", str(f), "--in-place", "--project", str(proj), "--force")
     r = run(*args, input="n\n")

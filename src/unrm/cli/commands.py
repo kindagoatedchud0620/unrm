@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import fnmatch
 import io
+import itertools
 import json
 import os
 import posixpath
@@ -12,6 +13,7 @@ import re
 import shlex
 import sys
 import unicodedata
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -36,6 +38,7 @@ from unrm.cli.text import (
 )
 from unrm.engine import api
 from unrm.engine.api import DiskStatus, FileRecord, Filter, Index, Quality, Version
+from unrm.engine.paths import canon, group_key, under
 
 OK, NOTHING, USAGE, REFUSED, PARTIAL_ONLY = 0, 1, 2, 3, 4
 
@@ -183,26 +186,70 @@ def _has_glob(p: str) -> bool:
     return any(ch in p for ch in "*?[")
 
 
-def _matches(path: str, pattern: str) -> bool:
-    """Exact path, a directory prefix, or a glob (no '/' -> matched against the basename)."""
-    if _has_glob(pattern):
-        if "/" not in pattern:
-            return fnmatch.fnmatchcase(path.rsplit("/", 1)[-1], pattern)
-        if not pattern.startswith("/") and not re.match(r"^[A-Za-z]:", pattern):
-            pattern = os.path.join(os.getcwd(), pattern).replace(os.sep, "/")
-        return fnmatch.fnmatchcase(path, pattern)
-    if path == pattern:
-        return True
-    return any(path == k or path.startswith(k.rstrip("/") + "/") for k in _keys(pattern))
+def _is_abs(p: str) -> bool:
+    return p.startswith("/") or bool(re.match(r"^[A-Za-z]:", p))
+
+
+def _glob(path: str, pattern: str) -> bool:
+    """fnmatchcase ("*" also crosses "/"), where each "**/" may also match zero folders."""
+    # shortcut: tries 2**n patterns for n "**/"; fine for typed globs, else build one regex
+    parts = pattern.split("**/")
+    return any(
+        fnmatch.fnmatchcase(path, "".join(p + s for p, s in zip(parts, (*seps, ""), strict=True)))
+        for seps in itertools.product(("*/", ""), repeat=len(parts) - 1)
+    )
 
 
 def _keys(arg: str) -> list[str]:
-    """Log keys a user path may mean: its absolute form, and as typed when it starts with "/"
-    (on Windows that is not absolute, but logs written on a POSIX machine use such keys)."""
-    keys = [os.path.normpath(os.path.abspath(arg)).replace(os.sep, "/")]
-    if arg.startswith("/"):
-        keys.append(posixpath.normpath(arg))
-    return keys
+    """Log keys a user path may mean, canonical like log keys (canon): each of
+    safety.user_paths(arg), and the arg as typed (a POSIX-style "/x" log key on Windows)."""
+    forms = [*safety.user_paths(arg), arg.replace(os.sep, "/")]
+    return list(dict.fromkeys(k for k in map(canon, forms) if k))
+
+
+def _within(path: str, keys: list[str]) -> bool:
+    """path is one of keys or inside one, compared as group_key like the engine."""
+    g = group_key(path)
+    return any(g == k or under(g, k) for k in map(group_key, keys))
+
+
+def _matcher(arg: str) -> Callable[[str], bool]:
+    """restore/show args: an exact path or a folder (any _keys form); a glob anchored at each
+    _keys form; or a glob with no "/", matched against the basename."""
+    if _has_glob(arg) and "/" not in arg.replace(os.sep, "/"):
+        return lambda path: fnmatch.fnmatchcase(path.rsplit("/", 1)[-1], arg)
+    keys = _keys(arg)
+    if _has_glob(arg):
+        return lambda path: any(_glob(path, k) for k in keys)
+    return lambda path: _within(path, keys)
+
+
+def _suffix_root(path: str, arg: str) -> str | None:
+    """The shallowest file or folder in path whose last components are arg, else None.
+    Whole components only: "src" never matches "mysrc"."""
+    s = "/" + posixpath.normpath(arg.replace(os.sep, "/")).strip("/")
+    i = path.find(s + "/")
+    return path[: i + len(s)] if i >= 0 else (path if path.endswith(s) else None)
+
+
+def _glob_matcher(pattern: str) -> Callable[[str], bool]:
+    """--glob: absolute or ./-relative patterns as _matcher; others match at any depth (a name
+    with no wildcard is a file or folder of that name; no "/" means the basename)."""
+    p = pattern.replace(os.sep, "/")
+    anchored = _is_abs(p) or p in (".", "..") or p.startswith(("./", "../"))
+    if anchored or ("/" not in p and _has_glob(p)):
+        return _matcher(pattern)
+    if not _has_glob(p):
+        return lambda path: _suffix_root(path, p) is not None
+    return lambda path: _glob(path, "*/" + p.rstrip("/"))
+
+
+def _in_project(files: list[FileRecord], project: Path | None) -> list[FileRecord]:
+    """Records at or under --project (any _keys form, compared like the engine)."""
+    if project is None:
+        return files
+    keys = _keys(os.path.expanduser(project.as_posix()))
+    return [r for r in files if _within(r.path, keys)]
 
 
 _best_label = best_label
@@ -242,7 +289,8 @@ def _file_json(rec: FileRecord) -> dict[str, Any]:
 def _select(index: Index, missing: bool, glob: str | None) -> list[FileRecord]:
     recs = [r for r in index.files.values() if not missing or r.disk == DiskStatus.MISSING]
     if glob:
-        recs = [r for r in recs if _matches(r.path, glob)]
+        m = _glob_matcher(glob)
+        recs = [r for r in recs if m(r.path)]
     return sorted(recs, key=lambda r: r.path)
 
 
@@ -281,7 +329,9 @@ SinceOpt = Annotated[
 BeforeOpt = Annotated[
     str | None, typer.Option("--before", metavar="T", help="View logs as of T (see below).")
 ]
-GlobOpt = Annotated[str | None, typer.Option("--glob", help="Path or basename glob.")]
+GlobOpt = Annotated[
+    str | None, typer.Option("--glob", help="Name, path or glob; relative ones match at any depth.")
+]
 
 
 def _flag(name: str, help: str) -> Any:
@@ -299,12 +349,9 @@ def _list(
     removed: bool,
 ) -> None:
     c = _get(ctx)
-    flt = Filter(
-        project=Path(os.path.abspath(project)) if project else None,
-        since=parse_time(since),
-        before=parse_time(before),
-    )
-    recs = _select(_scan(c, flt), missing, glob)
+    # --project is matched here, not in the engine, so every _keys form of it counts
+    flt = Filter(since=parse_time(since), before=parse_time(before))
+    recs = _in_project(_select(_scan(c, flt), missing, glob), project)
     if c.json or as_json:
         _emit_json(c, {"files": [_file_json(r) for r in recs]})
     else:
@@ -347,21 +394,30 @@ app.command("deleted", help="Alias for missing.", epilog=EPILOG)(missing_cmd)
 
 
 def _lookup(index: Index, arg: str, project: Path | None = None) -> tuple[list[FileRecord], bool]:
-    """(records, by_suffix): direct matches, else (non-glob only) a unique-suffix fallback.
+    """(records, ambiguous): direct matches, else (non-glob only) files whose path ends with arg
+    or that sit in a folder that does; ambiguous if those are 2+ different files or folders.
     --project filters first, so a suffix unique under it isn't called ambiguous."""
-    files = list(index.files.values())
-    if project is not None:
-        pres = tuple(k.rstrip("/") + "/" for k in _keys(project.as_posix()))
-        files = [r for r in files if r.path.startswith(pres)]
-    recs = [r for r in files if _matches(r.path, arg)]
+    files = _in_project(list(index.files.values()), project)
+    m = _matcher(arg)
+    recs = [r for r in files if m(r.path)]
     if recs or _has_glob(arg):
         return recs, False
-    suffix = "/" + arg.lstrip("/")
-    return [r for r in files if r.path.endswith(suffix)], True
+    roots = {r.path: _suffix_root(r.path, arg) for r in files}
+    recs = [r for r in files if roots[r.path]]
+    return recs, len({roots[r.path] for r in recs}) > 1
 
 
 def _no_match(c: Ctx, arg: str) -> None:
-    hint = shlex.quote("*" + arg.rstrip("/").rsplit("/", 1)[-1])
+    # a list --glob that searches wider: relative globs and bare names match at any depth there
+    p = posixpath.normpath(arg.replace(os.sep, "/"))
+    name = p.rsplit("/", 1)[-1]
+    if _has_glob(p) and not _is_abs(p):
+        q = p
+    elif "/" in p:
+        q = name
+    else:
+        q = "*" + name
+    hint = shlex.quote(q)
     c.err.print(f"unrm: no file in the logs matches {_e(arg)}; try: unrm list --glob {_e(hint)}")
 
 
@@ -524,8 +580,8 @@ def _restore_select(
 ) -> list[FileRecord]:
     found: dict[str, FileRecord] = {}
     for p in paths:
-        recs, by_suffix = _lookup(index, p, project)
-        if by_suffix and len(recs) > 1:
+        recs, ambiguous = _lookup(index, p, project)
+        if ambiguous:
             _ambiguous(c, p, recs)
             raise typer.Exit(NOTHING)
         if not recs and (project is None or not _lookup(index, p)[0]):

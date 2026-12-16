@@ -1,0 +1,211 @@
+"""Fix-plan 15/16: user path args match log keys (canon, realpath, $PWD); --glob/suffix rules."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from tests.fixturegen import Tree
+from unrm.cli.commands import app
+from unrm.engine import paths
+
+from .fakes import FakeEngine, record, sample_index, ver
+
+runner = CliRunner()
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks and $PWD")
+
+
+def run(*args: str):
+    return runner.invoke(app, list(args))
+
+
+def paths_of(r) -> list[str]:
+    d = json.loads(r.stdout)
+    return sorted(i["path"] for i in d.get("items", d.get("files", [])))
+
+
+# --- 15: a project reached through a symlinked folder --------------------------
+
+
+@pytest.fixture
+def linked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Logs use the logical path of a symlinked folder; the shell is in it ($PWD), so
+    os.getcwd() is the physical folder. On macOS tmp_path is also under /private/var."""
+    t = Tree(tmp_path / "t")
+    real = t.disk / "real"
+    (real / "src").mkdir(parents=True)
+    link = t.disk / "link"
+    link.symlink_to(real, target_is_directory=True)
+    s = t.session(cwd=str(link))
+    for name in ("x", "src/a.py", "src/b.py", "mysrc/c.py"):
+        s.write(name, name + "\n")
+    o = t.session(cwd=str(t.disk / "other"))  # same names elsewhere: suffix fallback is ambiguous
+    o.write("x", "ox\n")
+    o.write("src/d.py", "d\n")
+    t.finish()
+    monkeypatch.setenv("UNRM_CLAUDE_DIR", str(t.claude))
+    monkeypatch.chdir(link)
+    monkeypatch.setenv("PWD", str(link))
+    key = paths.canon(str(link))
+    assert key is not None
+    return t, key
+
+
+@posix_only
+@pytest.mark.parametrize(
+    ("args", "want"),
+    [
+        (("restore", "x"), ["x"]),
+        (("restore", "./x"), ["x"]),
+        (("restore", "src"), ["src/a.py", "src/b.py"]),
+        (("restore", "src/"), ["src/a.py", "src/b.py"]),
+        (("restore", "src/*.py"), ["src/a.py", "src/b.py"]),
+        (("restore", "x", "--project", "."), ["x"]),
+        (("list", "--project", "."), ["mysrc/c.py", "src/a.py", "src/b.py", "x"]),
+        (("list", "--glob", "./src"), ["src/a.py", "src/b.py"]),  # ./ anchors at the cwd
+    ],
+)
+def test_symlinked_cwd_args_match(linked, args: tuple[str, ...], want: list[str]) -> None:
+    _, key = linked
+    extra = ("--dry-run",) if args[0] == "restore" else ()
+    r = run(*args, *extra, "--json")
+    assert r.exit_code == 0, r.output
+    assert paths_of(r) == [f"{key}/{w}" for w in want]
+
+
+@posix_only
+def test_symlinked_cwd_absolute_show_and_in_place(linked) -> None:
+    t, key = linked
+    r = run("show", str(t.disk / "link" / "x"), "--json")  # as typed: /private/... on macOS
+    assert r.exit_code == 0 and json.loads(r.stdout)["path"] == f"{key}/x"
+    r = run("restore", "x", "--in-place", "--project", ".", "--dry-run", "--json")
+    assert r.exit_code == 0, r.output
+    (item,) = json.loads(r.stdout)["items"]
+    assert item["action"] == "create" and Path(item["target"]) == t.disk / "real" / "x"
+
+
+@posix_only
+def test_stale_pwd_never_widens(linked, monkeypatch: pytest.MonkeyPatch) -> None:
+    t, _ = linked
+    monkeypatch.setenv("PWD", str(t.disk / "other"))  # not the cwd: ignored
+    r = run("restore", "x", "--dry-run")
+    assert r.exit_code == 1 and "2 files match" in r.stderr
+    r = run("restore", "x", "--in-place", "--project", ".", "--dry-run")
+    assert r.exit_code == 1 and "--project" in r.stderr
+    assert run("list", "--project", ".", "--json").exit_code == 1
+
+
+# --- 16: --glob and suffix rules (fake engine, unrelated cwd) ----------------
+
+FILES = [
+    "/w/proj/README.md",
+    "/w/proj/docs/README.md",
+    "/w/proj/deep/a/b/README.md",
+    "/w/proj/READMEs/x.txt",
+    "/w/proj/src/a.py",
+    "/w/proj/src/lib/b.py",
+    "/w/proj/mysrc/c.py",
+    "/w/other/src/d.py",
+    "/tmp/p/t.txt",
+]
+READMES = ["/w/proj/README.md", "/w/proj/deep/a/b/README.md", "/w/proj/docs/README.md"]
+
+
+@pytest.fixture
+def fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeEngine:
+    claude = tmp_path / "claude"
+    claude.mkdir()
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    monkeypatch.delenv("PWD", raising=False)
+    monkeypatch.setenv("UNRM_CLAUDE_DIR", str(claude))
+    index = sample_index(claude)
+    index.files = {p: record(p, [ver(p, b"x\n")]) for p in FILES}
+    return FakeEngine(index).install(monkeypatch)
+
+
+@pytest.mark.parametrize(
+    ("pattern", "want"),
+    [
+        ("README.md", READMES),  # no wildcard: an exact basename, at any depth
+        ("*/README.md", READMES),
+        ("**/README.md", READMES),
+        ("docs/README.md", ["/w/proj/docs/README.md"]),
+        ("deep/**/README.md", ["/w/proj/deep/a/b/README.md"]),
+        ("deep/a/**/b/README.md", ["/w/proj/deep/a/b/README.md"]),  # "**/" = zero folders
+        ("/w/proj/**/README.md", READMES),
+        ("src", ["/w/other/src/d.py", "/w/proj/src/a.py", "/w/proj/src/lib/b.py"]),
+        ("src/", ["/w/other/src/d.py", "/w/proj/src/a.py", "/w/proj/src/lib/b.py"]),
+        ("src/*.py", ["/w/other/src/d.py", "/w/proj/src/a.py", "/w/proj/src/lib/b.py"]),
+        ("/w/proj/src", ["/w/proj/src/a.py", "/w/proj/src/lib/b.py"]),
+        ("READMEs", ["/w/proj/READMEs/x.txt"]),
+        (
+            "*.py",
+            ["/w/other/src/d.py", "/w/proj/mysrc/c.py", "/w/proj/src/a.py", "/w/proj/src/lib/b.py"],
+        ),
+        ("/private/tmp/p/*.txt", ["/tmp/p/t.txt"]),
+        ("./README.md", []),  # ./ anchors at the cwd, which has no logs
+        ("ysrc", []),
+        ("rc", []),
+    ],
+)
+def test_glob_rules(fake, pattern: str, want: list[str]) -> None:
+    r = run("list", "--glob", pattern, "--json")
+    assert r.exit_code == (0 if want else 1), r.output
+    assert paths_of(r) == want
+
+
+@pytest.mark.parametrize(
+    ("arg", "want"),
+    [
+        ("proj/src", ["/w/proj/src/a.py", "/w/proj/src/lib/b.py"]),  # a folder suffix
+        ("lib/", ["/w/proj/src/lib/b.py"]),
+        ("mysrc", ["/w/proj/mysrc/c.py"]),  # never "src"
+        ("deep", ["/w/proj/deep/a/b/README.md"]),
+        ("c.py", ["/w/proj/mysrc/c.py"]),
+        ("/private/tmp/p/t.txt", ["/tmp/p/t.txt"]),
+    ],
+)
+def test_restore_suffix_rules(fake, arg: str, want: list[str]) -> None:
+    r = run("restore", arg, "--dry-run", "--json")
+    assert r.exit_code == 0, r.output
+    assert paths_of(r) == want
+
+
+@pytest.mark.parametrize("arg", ["src", "README.md"])
+def test_restore_suffix_ambiguous(fake, arg: str) -> None:
+    r = run("restore", arg, "--dry-run")
+    assert r.exit_code == 1 and "files match" in r.stderr
+
+
+@pytest.mark.parametrize(
+    ("arg", "hint"),
+    [
+        ("nope.py", "'*nope.py'"),
+        ("./nope.py", "'*nope.py'"),
+        ("old/src/", "src"),
+        ("/x/y/README.md", "README.md"),
+        ("zz/*.py", "'zz/*.py'"),
+        ("/zz/*.py", "'*.py'"),
+    ],
+)
+def test_no_match_hint(fake, arg: str, hint: str) -> None:
+    r = run("restore", arg, "--dry-run")
+    assert r.exit_code == 1
+    assert f"try: unrm list --glob {hint}" in " ".join(r.stderr.split())
+
+
+def test_hint_finds_files(fake) -> None:
+    for arg, hint in (("old/src/", "src"), ("/x/y/README.md", "README.md"), ("/zz/*.py", "*.py")):
+        assert run("restore", arg, "--dry-run").exit_code == 1
+        assert run("list", "--glob", hint, "--json").exit_code == 0
+
+
+def test_project_case_follows_engine(fake) -> None:
+    r = run("list", "--project", "/W/PROJ/src", "--json")
+    assert r.exit_code == (0 if paths.FOLD else 1)

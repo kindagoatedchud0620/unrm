@@ -26,6 +26,7 @@ from pathlib import Path, PureWindowsPath
 
 from unrm.engine import api
 from unrm.engine.api import FileRecord, Quality, Version
+from unrm.engine.paths import canon
 
 
 class Action(str, Enum):
@@ -179,6 +180,25 @@ def safe_target(root: Path, original_path: str) -> Path | None:
     return Path(target)
 
 
+def user_paths(arg: str) -> list[str]:
+    """Absolute forms a user path argument may name: abspath, realpath and, for a relative arg,
+    joined to $PWD when that is the cwd (the logical path through a symlinked folder)."""
+    out = [os.path.abspath(arg)]
+    with contextlib.suppress(OSError, ValueError):  # ValueError: embedded NUL
+        out.append(os.path.realpath(arg))
+    pwd = os.environ.get("PWD")
+    if pwd and not os.path.isabs(arg) and _same_dir(pwd, os.curdir):
+        out.append(os.path.join(pwd, arg))
+    return list(dict.fromkeys(out))
+
+
+def _same_dir(a: str, b: str) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except (OSError, ValueError):
+        return False
+
+
 def _in_place_target(project: Path, original: str) -> Path | None:
     """The original path itself, if it is a plain path strictly under project."""
     if not original or "\x00" in original or not os.path.isabs(original):
@@ -187,7 +207,11 @@ def _in_place_target(project: Path, original: str) -> Path | None:
         return None  # a Windows path in POSIX logs can't be in place
     norm = os.path.normpath(original)
     proj = os.path.abspath(project)
-    for base in dict.fromkeys((proj, os.path.realpath(project))):
+    # log keys are canonical (/private/tmp -> /tmp) and may use a symlinked folder's logical
+    # path: also try those forms of project when they are the same folder
+    forms = [os.path.normpath(k) for k in map(canon, user_paths(str(project))) if k]
+    same = [b for b in forms if _same_dir(b, proj)]
+    for base in dict.fromkeys((proj, os.path.realpath(project), *same)):
         if not _inside(norm, base):
             continue
         rel = os.path.relpath(norm, base)
@@ -269,7 +293,7 @@ def plan_restore(
         if root_in_claude:
             skip(Action.SKIP_CLAUDE_DIR, "output folder is inside the claude dir")
             continue
-        t = _in_place_target(root, v.path) if in_place else safe_target(root, v.path)
+        t = _in_place_target(project or root, v.path) if in_place else safe_target(root, v.path)
         if t is None:
             where = "outside --project or " if in_place else ""
             skip(Action.SKIP_UNSAFE, f"path is {where}not safe to write")
