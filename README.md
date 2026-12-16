@@ -141,6 +141,15 @@ A restore uses the newest exact version, or the newest partial one if there is n
 - **Windows**: CI runs the tests on Windows, but the Windows-specific write path has had less testing than macOS and Linux.
 - Images and other binary files are listed, but their content can't be rebuilt.
 
+## What unrm does not restore
+
+unrm rebuilds what a file contained. It does not bring back:
+
+- **File mode and the exec bit.** New files get your umask's default mode, usually `0644`, so a restored script needs `chmod +x` again. A `--force` overwrite keeps the mode of the file it replaces.
+- **Modification times.** A restored file is dated when unrm wrote it.
+- **Symlinks.** unrm never creates links. Every restore is a regular file.
+- **Empty folders.** Folders are created only to hold restored files.
+
 ## Accuracy
 
 On one developer's machine, with about 30 days of real Claude Code logs, `unrm verify` checked **575** files. For **99.5%** of them (572 of 575), the rebuilt bytes matched the file on disk exactly. The 3 mismatches were files changed outside Claude Code after its last logged write. Counting only full-content sources (Write, whole-file Read, file-history, quoted heredoc), the figure is **99.6%**. `unrm list` took **1.8** s (warm, median of 5 runs, over 475 transcripts / ~770 MB of logs, Apple Silicon Mac). Measured 2026-12-11 with v0.1.0.
