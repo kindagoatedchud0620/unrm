@@ -4,7 +4,7 @@ Get back text files Claude Code wrote, edited or read in full, even after `rm`, 
 
 ![demo](demo/demo.gif)
 
-unrm is a local CLI and TUI. It rebuilds files from Claude Code's own logs under `~/.claude`, including files that a Bash command later deleted or overwrote (`rm`, `mv`, `sed -i`, `>`). [`/rewind`](https://code.claude.com/docs/en/checkpointing) works inside one session, on files Claude changed with its file editing tools; its docs say a file that only Bash commands changed stays as it is. unrm also rebuilds files Claude only read, from any session still in the logs. It only reads the logs and never sends anything over the network.
+unrm is a local CLI and TUI. It rebuilds files from Claude Code's own logs under `~/.claude`, including files that a Bash command later deleted or overwrote (`rm`, `mv`, `sed -i`, `>`). [`/rewind`](https://code.claude.com/docs/en/checkpointing) rolls back files Claude changed with its file editing tools, from that session's checkpoints; its docs say a file that only Bash commands changed stays as it is. unrm also rebuilds files Claude only read, from any session still in the logs. It only reads the logs and never sends anything over the network.
 
 ## Install
 
