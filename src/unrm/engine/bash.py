@@ -861,6 +861,10 @@ def _mv_cp(verb: str, args: list[str], cwd: str | None, res: Parsed) -> None:
 # a script that lists or walks folders, globs, or changes directory builds paths at run time
 _DYNAMIC_PATHS = re.compile(
     r"glob|walk|iterdir|listdir|scandir|readdir|chdir|\bfind\b|\bcd\b|pushd|\*\.|/\*|\*\*"
+    # bug 2: paths assembled from pieces: join(), Path / x, f"{d}/x", d + "/x", `${d}/x`, $D/x,
+    # "%s" % x, "{}".format(x), and paths taken from arguments or the environment
+    r"|join\(|\bPath\(|[)\w]\s+/\s+['\"\w(]|\{[^{}\n]*\}/|/\{|\$\{|\$\w+/"
+    r"|\+\s*['\"`]/|/['\"`]\s*\+|%[sd]|\.format\(|argv|environ|getenv|process\.env|expanduser"
 )
 
 

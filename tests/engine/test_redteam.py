@@ -1035,6 +1035,34 @@ def test_known_script_taints_only_what_it_names(
     assert not _stale(idx, s, script)
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        "import os\nopen(os.path.join('sub', 'b.txt'), 'w')\n",
+        "from pathlib import Path\n(Path('sub') / 'b.txt').write_text('')\n",
+        "d = 'sub'\nopen(f'{d}/b.txt', 'w')\n",
+        "d = 'sub'\nopen(d + '/b.txt', 'w')\n",
+        "const d = 'sub'\nrequire('fs').writeFileSync(`${d}/b.txt`, '')\n",
+        "const path = require('path')\nfs.writeFileSync(path.join('sub', 'b.txt'), '')\n",
+        "D=sub\necho x > $D/b.txt\n",
+        "import sys\nopen(sys.argv[1], 'w')\n",
+        "open('sub/%s' % name, 'w')\n",
+        "open('sub/{}'.format(name), 'w')\n",
+    ],
+)
+def test_known_script_building_paths_taints_the_tree(tmp_path: Path, body: str) -> None:
+    # bug 2: a path assembled at run time names no file we can see, so the whole cwd tree is
+    # unknown, not just the literal paths in the text
+    t = Tree(tmp_path)
+    s = t.session()
+    s.write("a.txt", "v1\n")
+    s.write("sub/b.txt", "v1\n")
+    s.write("gen.py", body)
+    s.bash("python gen.py")
+    idx = scan(t)
+    assert _stale(idx, s, "sub/b.txt"), body
+
+
 def test_unknown_or_partial_script_taints_the_tree(tmp_path: Path) -> None:
     t = Tree(tmp_path)
     s = t.session()
