@@ -99,12 +99,13 @@ No finding writes outside the output root or into the claude dir. The worst prob
   - Expected: record `(st_dev, st_ino)` of the root at plan time (or right after `makedirs`) and compare it with `fstat` of the opened root fd before writing.
   - Test idea: `test_apply_refuses_swapped_root`.
 
-- [ ] RT-14 [severity: low] `--in-place --force` overwrites existing files, which contradicts CLAUDE.md rule 4
+- [x] RT-14 [severity: low] `--in-place --force` overwrites existing files, which contradicts CLAUDE.md rule 4
   - accepted (lead triage 2026-12-11); not re-tested as a defect.
   - Repro: `restore …/exists.txt --in-place --project … --force` with a TTY (driven through a pty) and the answer `y`.
   - Observed: the file is overwritten with a hard-linked `.unrm-bak-<ts>` and the mode is kept, so no data is lost. CLAUDE.md says "`--in-place` only writes files that are currently missing", while design §4.1.5 allows force. `--dry-run --force` without a TTY shows `overwrite`, but the real run exits 3.
   - Expected: decide on one rule and align the docs and the code.
   - Test idea: `test_in_place_never_overwrites` (if CLAUDE.md wins).
+  - Status (HANDOFF item 8, 2026-12-16): kept the code (user decision 2026-12-16); the rule now matches it. CLAUDE.md rule 4 says `--in-place` only writes missing files unless `--force` is given, and that each overwrite needs a y/N answer in a terminal and keeps a `<name>.unrm-bak-<time>` copy first. `tests/cli/test_commands.py::test_no_overwrite_without_force_and_confirm` proves that, in place and with `--to`, nothing is overwritten without `--force`, with `--force` but no terminal (exit 3), or with `--force` and an n or empty answer. It goes red when the confirm is skipped, `--force` is ignored, or the terminal checks are removed.
 
 - [ ] RT-15 [severity: low] Case and NFC folding follows the host OS, not the filesystem the logs came from
   - accepted (lead triage 2026-12-11); not re-tested as a defect.

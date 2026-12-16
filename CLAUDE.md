@@ -9,8 +9,8 @@ Local CLI + TUI that rebuilds files Claude Code wrote, edited or read, from Clau
 3. **Zero network calls, no telemetry.**
 4. **Restoring never destroys data.**
    - Default output: a new folder `./unrm-restored/<timestamp>/`, mirroring original paths.
-   - `--in-place` only writes files that are currently missing.
-   - Overwriting an existing file needs `--force` plus an interactive confirm.
+   - `--in-place` only writes files that are currently missing, unless `--force` is given.
+   - Overwriting an existing file (in place or in a `--to` folder) needs `--force` plus a y/N confirm in a terminal for each file (`a` = yes to the rest), and first keeps a `<name>.unrm-bak-<time>` copy. Without a terminal, `--force` is refused.
    - `--dry-run` is always available.
 5. **Every path inside a transcript is untrusted input** (`..`, absolute paths, symlinks, odd encodings). Resolve it, then refuse anything that would land outside the chosen output root.
 6. **Write our own code.** Read claude-file-recovery and wdhwg001/csift for ideas only; don't copy their code. If any snippet is adapted, keep its MIT notice.

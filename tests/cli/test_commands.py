@@ -230,6 +230,41 @@ def test_restore_force_with_tty_confirms(
     assert [p.read_bytes() for p in proj.glob("f.txt.unrm-bak-*")] == [b"old"]
 
 
+# Rule 4 / RT-14: an existing file is replaced only with --force and a yes in a terminal.
+@pytest.mark.parametrize("mode", ["in_place", "to"])
+@pytest.mark.parametrize(
+    ("flags", "tty", "answer", "code"),
+    [
+        pytest.param((), True, "y\n", 1, id="no-force"),
+        pytest.param(("--force",), False, "y\n", 3, id="force-no-tty"),
+        pytest.param(("--force",), True, "n\n", 1, id="force-declined"),
+        pytest.param(("--force",), True, "\n", 1, id="force-default-no"),
+    ],
+)
+def test_no_overwrite_without_force_and_confirm(
+    env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode, flags, tty, answer, code
+) -> None:
+    work, eng = env
+    if mode == "in_place":
+        p2 = tmp_path / "p2"
+        p2.mkdir()
+        f = p2 / "f.txt"
+        k = paths.canon(f.as_posix()) or ""
+        where: tuple[str, ...] = ("--in-place", "--project", str(p2))
+    else:
+        f = work / "out/proj/f.txt"
+        f.parent.mkdir(parents=True)
+        k = "/proj/f.txt"
+        where = ("--to", "out")
+    f.write_bytes(b"old")
+    eng.index.files[k] = record(k, [ver(k, b"new")], DiskStatus.CHANGED)
+    monkeypatch.setattr(cli, "_stdin_is_tty", lambda: tty)
+    r = run("restore", k, *where, *flags, input=answer)
+    assert r.exit_code == code, r.output
+    assert f.read_bytes() == b"old"
+    assert sorted(p.name for p in f.parent.iterdir()) == ["f.txt"]
+
+
 def test_restore_refuses_claude_dir(env) -> None:
     work, _ = env
     r = run("restore", "/proj/src/gone.py", "--to", str(work.parent / "claude" / "x"), "--json")
