@@ -721,31 +721,52 @@ def _git_repo_wide(sub: str, args: list[str]) -> bool:
     return False
 
 
+_GIT_CLEAN_LONG = (
+    "--quiet",
+    "--dry-run",
+    "--force",
+    "--interactive",
+    "--exclude",
+    "--no-quiet",
+    "--no-dry-run",
+    "--no-force",
+    "--no-interactive",
+)
+
+
 def _git_clean(args: list[str]) -> list[str] | None:
     """git clean path operands, or None for a dry or interactive run (it removes nothing)."""
     paths: list[str] = []
+    on: set[str] = set()  # "n" dry run, "i" interactive: the last flag for each one wins
     i = 0
     while i < len(args):
         a = args[i]
         i += 1
         if a == "--":
-            return paths + args[i:]
-        # git takes any unique prefix (`--dry`, `--inter`); `--no-dry` is a real run
-        if a.startswith("--") and any(o.startswith(a) for o in ("--dry-run", "--interactive")):
-            return None
-        if a in ("--exclude", "--pathspec-from-file"):
+            return None if on else paths + args[i:]
+        name, eq, _ = a.partition("=")
+        # git takes any unique prefix of a long option (`--dry`, `--excl`); an unknown or
+        # ambiguous word matches nothing, so it counts as a real clean (the safe side)
+        hit = [o for o in _GIT_CLEAN_LONG if o.startswith(name)] if name.startswith("--") else []
+        opt = hit[0] if len(hit) == 1 else ""
+        if eq and opt != "--exclude":
+            opt = ""  # `--dry-run=x` is a git error, not a dry run: keep tainting
+        if opt in ("--dry-run", "--interactive"):
+            on.add("n" if opt == "--dry-run" else "i")
+        elif opt in ("--no-dry-run", "--no-interactive"):
+            on.discard("n" if opt == "--no-dry-run" else "i")
+        elif a == "--pathspec-from-file" or (opt == "--exclude" and not eq):
             i += 1  # the value is a pattern/file, not a target
         elif a.startswith("--"):
             continue
         elif a.startswith("-"):
             # `-e` takes a value: the rest of the cluster or the next word
             flags, e, val = a[1:].partition("e")
-            if set(flags) & {"n", "i"}:
-                return None
+            on |= set(flags) & {"n", "i"}
             i += 1 if e and not val else 0
         else:
             paths.append(a)
-    return paths
+    return None if on else paths
 
 
 def _read_only(name: str, words: list[str]) -> bool:

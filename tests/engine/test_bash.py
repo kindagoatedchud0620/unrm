@@ -160,6 +160,25 @@ def test_git_clean_abbreviations() -> None:
         "git clean -fd --dry-run-x",
     ):
         assert ops(cmd) == [("tree", "/w/p", "clean")], cmd
+    # an abbreviated --exclude is an option with a value, never a target
+    for cmd in (
+        "git clean -fd --excl build",
+        "git clean -fd --e build",
+        "git clean -fd --excl=build",
+    ):
+        assert ops(cmd) == [("tree", "/w/p", "clean")], cmd
+    # the last dry-run / interactive flag wins; unrelated flags do not undo it
+    for cmd in (
+        "git clean -n -fd --no-dry-run",
+        "git clean -n -fd --no-dry",
+        "git clean --dry-run -fd --no-d",
+        "git clean -i -fd --no-interactive",
+        "git clean -n --no-dry-run --force",
+    ):
+        assert ops(cmd) == [("tree", "/w/p", "clean")], cmd
+    assert ops("git clean --dry-run=x -fd") == [("tree", "/w/p", "clean")]
+    for cmd in ("git clean --no-dry-run -n", "git clean -n --no-force -fd", "git clean -n --no-q"):
+        assert ops(cmd) == [], cmd
 
 
 def test_package_managers_touch_manifests() -> None:

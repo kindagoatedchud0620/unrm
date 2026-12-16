@@ -89,6 +89,8 @@ def test_mv_tracked_source_still_carries_state(tmp_path: Path) -> None:
         "git -C sub clean -fd",
         "git clean -fd sub",
         "git clean --no-dry -fd",
+        "git clean -fd --excl build",
+        "git clean -n -fd --no-dry-run",
     ],
 )
 def test_git_worktree_rewrites_untrack_repo_files(tmp_path: Path, cmd: str) -> None:
