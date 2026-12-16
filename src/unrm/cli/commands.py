@@ -24,7 +24,7 @@ import typer
 from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
-from typer.core import TyperGroup
+from typer.core import TyperCommand, TyperGroup
 
 from unrm.cli import safety
 from unrm.cli.text import (
@@ -98,6 +98,13 @@ class _JsonErrors(TyperGroup):
             if ctx.meta.get("unrm.json"):
                 _usage_json(e)
             raise
+
+
+class _RestoreCommand(TyperCommand):
+    """Typer shows our optional paths as [PATH]...; the usage line should say PATH..."""
+
+    def collect_usage_pieces(self, ctx: Any) -> list[str]:
+        return [x.replace("[PATH]...", "PATH...") for x in super().collect_usage_pieces(ctx)]
 
 
 app = typer.Typer(
@@ -731,7 +738,7 @@ def _restore_select(
     return sorted(found.values(), key=lambda r: r.path)
 
 
-def _at_notes(r: FileRecord, v: Version, at: datetime) -> list[str]:
+def _at_notes(r: FileRecord, v: Version, at: datetime, full: bool) -> list[str]:
     """Why the state picked for --at may not be the file's state at T."""
     vts = v.ts
     if vts is None:
@@ -740,7 +747,7 @@ def _at_notes(r: FileRecord, v: Version, at: datetime) -> list[str]:
     out = []
     unk = next((x for x in later if x.quality == Quality.UNKNOWN or x is r.stale_by), None)
     if unk is not None:
-        out.append(f"stale at T: {what(unk)} at {_short(unk.ts)}")
+        out.append(f"stale at T: {what(unk, full)} at {_short(unk.ts)}")
     if later and later[-1].quality == Quality.ABSENT:
         out.append("file did not exist at T; restoring last content before it")
     return out
@@ -752,12 +759,13 @@ def _no_version_item(r: FileRecord, at: datetime, root: Path) -> safety.PlannedW
     return safety.PlannedWrite(r.versions[0], root, safety.Action.SKIP_NO_CONTENT, False, reason)
 
 
-@app.command("restore", epilog=RESTORE_EPILOG + "\n\n" + EPILOG)
+@app.command("restore", cls=_RestoreCommand, epilog=RESTORE_EPILOG + "\n\n" + EPILOG)
 def restore_cmd(
     ctx: typer.Context,
     paths: Annotated[
-        list[str], typer.Argument(help="Paths, folders, globs, or a unique path suffix.")
-    ],
+        list[str] | None,
+        typer.Argument(metavar="PATH", help="Paths, folders, globs, or a unique path suffix."),
+    ] = None,
     at: Annotated[
         str | None, typer.Option("--at", metavar="T", help="Restore the state at T.")
     ] = None,
@@ -780,6 +788,11 @@ def restore_cmd(
 ) -> None:
     """Rebuild files into a fresh ./unrm-restored/<time>/ folder (or --to / --in-place)."""
     c = _get(ctx, as_json)
+    if not paths:  # optional only so the error below can say what to type
+        _fail(
+            c, USAGE, "restore needs a PATH (a file, folder or glob), e.g. unrm restore src/app.py"
+        )
+    full = c.verbose > 0 or c.json  # JSON reasons keep whole commands, as list/show --json do
     # The shell leaves ~ unexpanded after `=`; expand only the user's own options, never log paths.
     project = project.expanduser() if project else None
     to = to.expanduser() if to else None
@@ -804,9 +817,9 @@ def restore_cmd(
                 continue
             v = before[-1]
         elif at_dt is not None:
-            notes[r.path] = _at_notes(r, v, at_dt)
+            notes[r.path] = _at_notes(r, v, at_dt, full)
         elif v is r.best and r.stale_by:
-            notes[r.path] = [stale_note(r) or ""]
+            notes[r.path] = [stale_note(r, full) or ""]
         notes.setdefault(r.path, []).extend(warning_notes(v))
         if (k := _spellings(r)) > 1:
             notes[r.path].append(

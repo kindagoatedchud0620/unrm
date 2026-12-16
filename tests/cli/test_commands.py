@@ -741,6 +741,41 @@ def test_restore_at_after_unknown_notes_stale(env) -> None:
     assert not js(r)["items"][0]["reason"]
 
 
+def test_restore_plan_shortens_stale_command_unless_verbose(env) -> None:
+    _, eng = env
+    q, s = api.Quality, api.Source
+    cmd = "sed -i " + "s/a/b/;" * 50 + " st.txt"
+    cut = cmd[:59] + "…"
+    p, b = "/proj/st.txt", "/q/at.txt"
+    sed = ver(p, None, quality=q.UNKNOWN, source=s.BASH_UNTRACKED, minutes=1, command=cmd)
+    eng.index.files[p] = rec = record(p, [ver(p, b"x\n"), sed])
+    rec.stale_by = sed
+    unk = ver(b, None, quality=q.UNKNOWN, source=s.BASH_UNTRACKED, minutes=25, command=cmd)
+    eng.index.files[b] = record(b, [ver(b, b"v1\n", minutes=20), unk, ver(b, b"v2\n", minutes=29)])
+    at = ("--at", "2026-12-01T12:26:00Z")
+    for path, extra, lead in ((p, (), "older than last change"), (b, at, "stale at T")):
+        args = ("restore", path, *extra, "--dry-run")
+        out = _plain(run(*args).stdout)
+        assert lead in out and f"`{cut}`" in out
+        assert cmd not in out
+        assert cmd in run("-v", *args).stdout
+        (item,) = js(run(*args, "--json"))["items"]
+        assert cmd in item["reason"]
+
+
+def test_restore_usage_says_path(env) -> None:
+    work, _ = env
+    out = _plain(run("restore", "--help").stdout)
+    assert "[OPTIONS] PATH..." in out and "{" not in out
+    r = run("restore")
+    out = _plain(r.output)
+    assert r.exit_code == 2
+    assert "restore needs a PATH" in out and "unrm restore src/app.py" in out
+    assert list(work.iterdir()) == []
+    r = run("--json", "restore")
+    assert r.exit_code == 2 and js(r)["code"] == 2 and "restore needs a PATH" in js(r)["error"]
+
+
 def test_restore_at_while_absent_notes_it(env) -> None:
     _, eng = env
     _at_index(eng)
