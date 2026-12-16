@@ -1117,6 +1117,18 @@ def test_script_run_from_home_taints_only_files_directly_in_home(tmp_path: Path)
     assert _stale(idx, s, "top.txt") and not _stale(idx, s, "proj/a.txt")
 
 
+@pytest.mark.parametrize("run", ["python proj/tools/fix.py", "bash proj/gen.sh", "proj/run.sh"])
+def test_script_run_from_home_taints_its_own_project(tmp_path: Path, run: str) -> None:
+    # bug 1: a script of unknown text run from home most likely edits the project it lives in
+    t = Tree(tmp_path)
+    s = t.session(cwd=str(tmp_path))
+    s.write("proj/a.txt", "v1\n")
+    s.write("other/b.txt", "v1\n")
+    s.bash(run)
+    idx = scan(t)
+    assert _stale(idx, s, "proj/a.txt") and not _stale(idx, s, "other/b.txt")
+
+
 @pytest.mark.parametrize(
     ("cmd", "stale"),
     [

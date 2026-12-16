@@ -25,7 +25,7 @@ from typing import Any
 
 from unrm.engine.api import Origin, Source
 from unrm.engine.bash import script_paths
-from unrm.engine.paths import group_key
+from unrm.engine.paths import group_key, under
 
 State = tuple[Any, ...]
 UNKNOWN: State = ("U",)
@@ -154,6 +154,12 @@ def partial_text(state: State) -> str:
     in order, each with its own line ending (the file's last line may have none)."""
     _, lines, _total, no_nl = state
     return "".join(lines[n] + ("" if n == no_nl else "\n") for n in sorted(lines))
+
+
+def _top_folder(path: str, root: str) -> str | None:
+    """root/<first folder> when path lies in a folder below root, else None (bug 1)."""
+    rest = path[len(root.rstrip("/")) + 1 :] if under(path, root) else ""
+    return root.rstrip("/") + "/" + rest.split("/", 1)[0] if "/" in rest else None
 
 
 def state_bytes(state: State) -> bytes | None:
@@ -382,7 +388,13 @@ def run(events: Iterable[Ev]) -> dict[str, PathLog]:
         named = script_paths(text, ev.path or "") if text is not None else None
         if named is None:
             pk = group_key(ev.path or "")
-            hits = sorted(c for c in kids.get(pk, ()) if c in logs) if shallow else subtree(pk)
+            if not shallow:
+                hits = subtree(pk)
+            else:  # run from home: its direct files, and the top folder the script lives in
+                hits = sorted(c for c in kids.get(pk, ()) if c in logs)
+                top = _top_folder(group_key(script), pk) if script else None
+                if top:
+                    hits = sorted({*hits, *subtree(top)})
         else:
             hits = sorted({g for p in named for g in subtree(group_key(p))})
         return [g for g in hits if g != sk]
