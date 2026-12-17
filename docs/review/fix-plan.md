@@ -102,6 +102,8 @@ Item 9 follow-up (script-aware taint, user-approved): plain item 9 dropped real-
 - **Restore layout:** keep mirroring full absolute paths (recommended for v0.1), or add `--relative-to <dir>`.
 - **Exec bit:** document only (recommended), or restore +x when a logged `chmod +x` is seen.
 
+- **2026-12-17, confirmed by the user:** CLAUDE.md rule 4 as reworded on fix/bugs-8-22 (`--in-place` writes only missing files unless `--force`; each overwrite needs `--force`, a y/N per file in a terminal with `a` = yes to the rest, and keeps a `.unrm-bak-<time>` copy; `--force` without a terminal is refused). The README headline drops the "/rewind can't undo rm" claim.
+
 ## Follow-ups found while planning Phase 2
 
 - **Done (d7e3b33).** After a `cd` unrm can't follow (`cd $X`, `cd -`), a later relative overwrite of a tracked file keeps its exact label (T-261215-d9y-05). Needs a match-at-any-depth taint in replay.py.
