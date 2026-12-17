@@ -16,7 +16,7 @@ uv tool install .
 pipx install .
 ```
 
-You need Python 3.10 or newer. Run bare `unrm` in a terminal to open the interactive browser (TUI). The subcommands below work anywhere.
+You need Python 3.10 or newer. Run bare `unrm` in a terminal to open the interactive browser (TUI; see TUI keys below). When its output is piped or redirected, or with `--json`, bare `unrm` prints the `unrm list` output instead. The subcommands below work anywhere.
 
 ## Quick start
 
@@ -40,6 +40,7 @@ Each missing file comes with the `rm` or `mv` that removed it, when that command
 $ unrm show src/a.py
 /work/proj/src/a.py  missing  best: exact
 removed by `rm -rf src/` in session e3e70682 at 2026-11-20 04:00:15
+times are local (EST, UTC-05:00)
  time                 source   quality  session   note
  2026-11-20 04:00:05  Write    exact *  e3e70682
  2026-11-20 04:00:15  Bash rm  absent   e3e70682  rm -rf src/
@@ -53,19 +54,19 @@ Diffs between versions are shown by default (`--no-diff` turns them off). `--at 
 ```console
 $ unrm restore --dry-run /work/proj/src
 DRY RUN — nothing written; this folder will not be created
-would write to: ./unrm-restored/20261211-213417
- path                      action        target
- /work/proj/src/a.py       would create  ./unrm-restored/20261211-213417/work/proj/src/a.py
- /work/proj/src/deep/b.py  would create  ./unrm-restored/20261211-213417/work/proj/src/deep/b.py
+would write to: /home/me/unrm-restored/20261211-213417
+ path                      action        target                                                          note
+ /work/proj/src/a.py       would create  /home/me/unrm-restored/20261211-213417/work/proj/src/a.py
+ /work/proj/src/deep/b.py  would create  /home/me/unrm-restored/20261211-213417/work/proj/src/deep/b.py
 ```
 
 **4. Restore**
 
 ```console
 $ unrm restore /work/proj/src
-output folder: ./unrm-restored/20261211-213417
+output folder: /home/me/unrm-restored/20261211-213417
  ...
-wrote 2 file(s) to ./unrm-restored/20261211-213417; skipped 0
+wrote 2 file(s) to /home/me/unrm-restored/20261211-213417; skipped 0
 ```
 
 Files go into a new folder that mirrors each file's full original path. Use `--to DIR` to pick the folder, `--at T` to restore the state at time T, or `--in-place --project /work/proj` to recreate missing files where they were.
@@ -91,7 +92,7 @@ unrm scans the session transcripts (`projects/*/*.jsonl`, subagents included) an
 **Sources, best first**
 
 1. **Full content**: a `Write`, a `Read` of the whole file, a file-history backup blob, or a Bash heredoc with a quoted delimiter (`cat > f <<'EOF'`).
-2. **Derived**: an `Edit` (or MultiEdit) applied to a known full state, and `mv` / `cp` of a known file. Edits whose `old_string` doesn't match exactly once make the state unknown. unrm never guesses.
+2. **Derived**: an `Edit` (or MultiEdit) or a `bashEditDiff` (see below) applied to a known full state, and `mv` / `cp` of a known file. Edits whose `old_string` doesn't match exactly once make the state unknown. unrm never guesses.
 3. **Partial**: ranged `Read`s, which give only some lines.
 
 **file-history**: Claude Code keeps backup copies of files it edits under `~/.claude/file-history/`. unrm reads them as full-content sources. A backup reflects the disk at that moment, so it replaces the transcript state when the two differ, and unrm notes that the file was changed outside Claude.
@@ -105,14 +106,71 @@ unrm scans the session transcripts (`projects/*/*.jsonl`, subagents included) an
 | `unknown` | something changed the file in a way unrm can't replay |
 | `exact (stale)` | the best version is exact, but a later change is unknown, so that version may be older than what you had |
 | `absent` | the file was deleted at that point |
+| `—` | nothing to rebuild: no version unrm can use (for example an image, a file only changed by commands unrm can't replay, or a write whose result was never logged). `--restorable` hides these rows in `list` and `missing` |
+| `(!)` after a label | that version has a warning, for example that the file was changed outside Claude first. `unrm show` prints it |
 
 A restore uses the newest exact version, or the newest partial one if there is no exact version. A deleted file comes back with its last known content.
+
+**Status** (the `status` column)
+
+| status | meaning |
+|---|---|
+| `missing` | not on disk now |
+| `match` | on disk and byte-for-byte equal to the best exact version |
+| `match (stale)` | the same, although a change unrm can't replay was logged after that version: the file on disk still equals it, so there is nothing to restore |
+| `changed` | on disk but not equal to the best exact version (it differs, there is no exact version, or it can't be read) |
+
+**Why `stale` is common.** unrm marks a file unknown whenever a logged command may have changed it in a way unrm can't replay, even if the command probably left it alone. Repo-wide git commands (`git pull`, `merge`, `rebase`, `switch`, `checkout <branch>`, `stash` / `stash pop`, `reset --hard`, `git clean` without paths and similar), `make`, `pre-commit` and formatters run without a path mark every tracked file under the folder they ran in. Scripts do the same unless unrm knows their text (see Honest limits). On one developer's real logs, 71% of the files whose best version was exact were stale. A stale version is still the newest bytes unrm has, and `unrm show <path>` prints what made it stale and when.
 
 **Bash commands it understands**
 
 - Replayed: `rm` (including `-r` on folders and globs), `mv` / `git mv` (renames are followed), `cp`, quoted heredocs (`cat > f <<'EOF'`), and `cd DIR &&` before any of these.
 - Marked unknown (the file changed, but unrm can't tell how): `sed -i`, `perl -pi`, `>` / `>>` / `tee`, `truncate`, `git checkout -- …`, `git restore`, `git clean`, `git reset --hard`, `git pull` / `merge` / `stash pop`, package managers, `find -delete`, `unlink`, and any other command that isn't a known read-only one (`cat`, `grep`, `ls`, `git diff`, `sed -n` and similar) and names a tracked file or folder. `git clean` with paths marks those paths; without paths it marks every tracked file under the folder it ran in; a dry run (`-n`) or interactive run (`-i`) marks nothing.
 - Not parsed: subshells, `$(…)` and variable operands. Inline scripts are never run. If one mentions a tracked path, the file is marked unknown.
+
+When Claude Code logged a `bashEditDiff` (its diff of what a Bash command changed) for a file the command names directly, as in `sed -i … a.py`, unrm applies that diff instead of marking the file unknown. A diff that doesn't apply makes the file unknown. Other Bash changes that unrm marks unknown show the source `Bash (untracked write)` in `unrm show` and `--json`.
+
+## Reference
+
+### TUI keys
+
+| key | action |
+|---|---|
+| `/` | search; Esc or Enter goes back to the list |
+| `f` | cycle the filter: all, missing, changed |
+| `m` | switch between missing only and all |
+| `space` | mark or unmark a file |
+| `r` | restore the marked files, or the current one |
+| `enter` | on a timeline row: diff against the previous version |
+| `tab` | move between panes |
+| `?` | help |
+| `q` | quit |
+
+Search ignores case. Plain text matches any part of the path; a query with `*` or `?` is a glob over the whole path. In the restore dialog, `y` writes, `p` adds partial rebuilds (written as `<name>.unrm-partial`), and `n`, `q` or Esc cancels. The TUI always restores into a new `./unrm-restored/<timestamp>/` folder and never overwrites a file.
+
+### `--glob`
+
+`list` and `missing` take `--glob` with a name, a path or a pattern (`*`, `?`, `[…]`):
+
+- Starting with `/`, `./` or `../`: anchored at that path (relative ones from the current folder). Without a wildcard it matches that file, or everything in that folder.
+- A wildcard and no `/` (`*.py`): matched against file names.
+- Anything else matches at any depth. Without a wildcard, `src` or `src/a.py` matches whole names only: `src` never matches `mysrc`, and `README` doesn't match `README.md`. A folder matches everything in it.
+- `*` also matches across `/`, so `src/*.py` includes `src/deep/b.py`. `**/` matches zero or more folders.
+- A pattern may have at most 6 separate `**/` parts (repeats like `**/**/` count as one). More is a usage error (exit 2). The same cap applies to globs given to `show` and `restore`.
+
+### JSON output
+
+With `--json`, each command prints one JSON object on stdout. Times are ISO-8601 in UTC (`+00:00`), not local like the tables, and commands are never shortened.
+
+| command | keys |
+|---|---|
+| `list`, `missing` | `files`: one object per file with `path`, `disk` (`match`, `changed` or `missing`), `best` (`exact`, `partial` or `null`), `best_source`, `stale`, `stale_by` (`source`, `ts`, `command`), `last_touched`, `sessions`, `versions` (a count), `binary`, `removed_by` (`command`, `session`, `ts`), `moved_to` |
+| `show` | the keys of one `files` entry, plus `timeline` (one object per version: `ts`, `source`, `quality`, `session`, `confirmed`, `size`, `sha256`, `command`, `note`, `warnings`, `diff`) and `restore_version` (the index in `timeline` of the version `restore` would use, or `null`) |
+| `restore` | `root`, `in_place`, `dry_run`, `items` (each: `path`, `target`, `action`, `partial`, `quality`, `source`, `ts`, `reason`, `error`) |
+| `verify` | `checked`, `exact`, `percent`, `stale_match`, `skipped` (reason to count), `by_source` (source to `exact` and `checked`), `mismatches` (`path`, `reason`) |
+| `doctor` | `claude_dir`, `projects_dir_exists`, `file_history_exists`, `sessions`, `transcripts`, `oldest`, `newest`, `cc_versions`, `cleanup_period_days`, `cleanup_is_default`, `file_history_missing_backups`, `warnings`, `dup_conflicts` |
+
+Errors print `{"error": …, "code": n}` on stdout instead (plus `details` when there are any), where `code` is the exit code.
 
 ## Safety
 
@@ -121,7 +179,7 @@ A restore uses the newest exact version, or the newest partial one if there is n
 - **Default output is a new folder**, `./unrm-restored/<timestamp>/`, which must not already exist. Files are created with exclusive-create, so nothing in it is ever overwritten.
 - **`--dry-run`** prints the full plan and writes nothing, not even the folder.
 - **`--in-place`** creates missing files only, unless you add `--force` (next item). It requires `--project DIR` and writes only under that folder.
-- **Overwriting** an existing file (in a `--to` folder or in place) requires `--force` and an answer in a terminal for each file: `y` replaces it, `n` or Enter keeps it, `a` replaces it and every file after it. Without a terminal, `--force` is refused (a `--dry-run` still runs). Before replacing a file, unrm keeps a `<name>.unrm-bak-<time>` copy.
+- **Overwriting** an existing file (in a `--to` folder or in place) requires `--force` and an answer in a terminal for each file: `y` replaces it, `n` or Enter keeps it, `a` replaces it and every file after it. Without a terminal, `--force` is refused (a `--dry-run` still runs). Before replacing a file, unrm keeps a `<name>.unrm-bak-<time>` copy. That copy is a hard link, so `--force` needs a filesystem with hard links: on exFAT or FAT the overwrite fails and the file stays as it was. Use `--to` with a folder on another disk instead. Restores that only create new files don't need hard links.
 - **Paths in transcripts are untrusted.** `..` components, symlinks inside the output folder and over-long names are refused. Windows-reserved names and control characters are escaped. Every target is checked to stay inside the output root.
 
 ## Honest limits
