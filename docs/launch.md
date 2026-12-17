@@ -23,7 +23,7 @@ On my own ~30 days of logs, `unrm verify` checked 575 files that are still on di
 
 Limits: it only knows files Claude touched, and only while the logs exist. Claude Code deletes sessions after `cleanupPeriodDays` (default 30), so raise that setting if you want a longer safety net.
 
-Install (not on PyPI yet): from a clone, `uv tool install .` or `pipx install .`. MIT licensed.
+Install: `uv tool install unrm` or `pipx install unrm`. MIT licensed.
 
 ## X / Bluesky
 
@@ -31,7 +31,7 @@ Get back text files Claude Code wrote, edited or read in full, even after `rm`, 
 
 It rebuilds files from Claude Code's own local logs, read-only and with no network. On one dev's ~30 days of logs, 99.5% of checked files rebuilt byte-for-byte.
 
-Not on PyPI yet. From a clone: uv tool install .
+Install: uv tool install unrm
 
 ## Reddit r/ClaudeAI
 
@@ -56,4 +56,4 @@ What it can't do:
 
 On my ~30 days of logs: 575 files checked, 99.5% byte-for-byte matches, and `unrm list` took 1.8 s. Your numbers will differ.
 
-Not on PyPI yet. From a clone: `uv tool install .` / `pipx install .`. MIT. Feedback and bug reports welcome. Please don't paste real transcript content into issues.
+Install: `uv tool install unrm` / `pipx install unrm`. MIT. Feedback and bug reports welcome. Please don't paste real transcript content into issues.
