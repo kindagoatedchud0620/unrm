@@ -102,7 +102,7 @@ Canonical key: an absolute path string.
 Each snapshot `trackedFileBackups[key]` gives the path `join(realParentDir, basename(key))` (verified 5,197/5,197). The blob is `file-history/<session>/<backupFileName>`, where session = the transcript's session id. A missing blob is counted in doctor and produces no event. Blobs are FULL sources with ts = `backupTime`. A blob that contradicts an EXACT transcript state at the same moment gets a warning, and the transcript wins.
 
 ### 2.7 Disk status
-`MISSING` if `not os.path.lexists(path)`. `MATCH` if the bytes equal `best.content` and the last version is EXACT. Otherwise `CHANGED`. Reading the disk is lazy (only for listed files) and capped at 50 MB per file.
+`MISSING` if `not os.path.lexists(path)`. `MATCH` if best is EXACT and the disk bytes equal `best.content`, whatever came after best: a later unknown event makes best stale (`stale_by`), shown as `match (stale)` in the CLI, but the disk still proves those bytes. Otherwise `CHANGED`. So `list`'s match count = verify's exact matches + `stale_match`. Reading the disk is lazy (only for listed files) and capped at 50 MB per file.
 
 ## 3. Engine API
 Frozen in `src/unrm/engine/api.py`: `scan(claude_dir, Filter) -> Index`, `version_at`, `unified_diff`, `verify`, `doctor`, plus the dataclasses `Version / FileRecord / Index / ScanStats / VerifyReport / DoctorReport` and the enums `Source / Quality / DiskStatus`. Builders may add private helpers. A signature change needs the lead's sign-off and a note in the PR.

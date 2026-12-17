@@ -211,9 +211,9 @@ unrm rebuilds what a file contained. It does not bring back:
 
 ## Accuracy
 
-On one developer's machine, with about 30 days of real Claude Code logs, `unrm verify` checked **575** files. For **99.5%** of them (572 of 575), the rebuilt bytes matched the file on disk exactly. The 3 mismatches were files changed outside Claude Code after its last logged write. Counting only full-content sources (Write, whole-file Read, file-history, quoted heredoc), the figure is **99.6%**. `unrm list` took **1.8** s (warm, median of 5 runs, over 475 transcripts / ~770 MB of logs, Apple Silicon Mac). Measured 2026-12-11 with v0.1.0.
+On one developer's machine, with about 30 days of real Claude Code logs (558 transcripts, ~900 MB), `unrm verify` checked **437** files, and for **all 437** the rebuilt bytes matched the file on disk exactly. One more file was set aside because it changed after all logged activity in its folder. `unrm list` took **2.9 s** (warm, median of 5 runs, Apple Silicon Mac). Measured 2026-12-16 with v0.1.0.
 
-What this measures: byte-for-byte equality between unrm's rebuild and the current disk, for files that still exist and whose newest state Claude logged as exact. Files whose newest state is unknown, partial or binary are skipped and not counted. It is one machine's logs, not a guarantee for yours. Run `unrm verify` to measure your own.
+What this measures: byte-for-byte equality between unrm's rebuild and the current disk, for files that still exist and whose newest state Claude logged as exact. That is a biased sample: files that were deleted, or whose newest state is unknown, partial or binary, are not checked (about 1,700 on the same machine). On those logs 71% of exact versions were labeled `stale`, mostly because a script unrm can't read ran in their folder; most of those still matched the disk. It is one machine's logs, not a guarantee for yours. Run `unrm verify` to measure your own.
 
 ## Comparison
 
