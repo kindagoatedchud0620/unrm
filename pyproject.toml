@@ -32,7 +32,7 @@ Changelog = "https://github.com/kindagoatedchud0620/unrm/blob/main/CHANGELOG.md"
 unrm = "unrm.cli:main"
 
 [dependency-groups]
-dev = ["pytest>=8", "hypothesis>=6", "ruff>=0.6", "mypy>=1.10", "pytest-asyncio>=0.23"]
+dev = ["pytest>=8", "hypothesis>=6.100", "ruff>=0.6", "mypy>=1.10", "pytest-asyncio>=0.24"]
 
 [build-system]
 requires = ["uv_build>=0.13.8,<0.14.0"]

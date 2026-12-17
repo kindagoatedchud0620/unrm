@@ -230,7 +230,9 @@ class UnrmApp(App[None]):
 
     def _show_progress(self) -> None:
         done, total = self._progress
-        self.query_one("#progress", ProgressBar).update(total=total or None, progress=done)
+        bars = self.query("#progress")  # gone once q has torn the screen down mid-scan
+        if bars:
+            bars.first(ProgressBar).update(total=total or None, progress=done)
 
     def on_worker_state_changed(self, event: Worker.StateChanged) -> None:
         if event.worker.name != "scan":
